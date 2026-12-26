@@ -1,0 +1,102 @@
+name: Build iOS (Unsigned IPA)
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE'
+  workflow_dispatch:
+    inputs:
+      build_mode:
+        description: Flutter build mode
+        required: true
+        default: release
+        type: choice
+        options: [release, profile, debug]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FLUTTER_VERSION: '3.50.4' # 与本机 Flutter 版本保持一致
+
+jobs:
+  build-ios:
+    name: Build unsigned IPA on macOS
+    runs-on: macos-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Show toolchain
+        run: |
+          flutter --version
+          xcodebuild -version
+
+      - name: Cache CocoaPods
+        uses: actions/cache@v6
+        with:
+          path: ios/Pods
+          key: pods-${{ runner.os }}-${{ hashFiles('ios/Podfile.lock') }}
+          restore-keys: |
+            pods-${{ runner.os }}-
+
+      - name: Get Flutter packages
+        run: flutter pub get
+
+      - name: Install CocoaPods
+        working-directory: ios
+        run: pod install
+
+      - name: Analyze
+        run: flutter analyze
+
+      - name: Test
+        run: |
+          if [ -d test ]; then
+            flutter test
+          else
+            echo "No test/ directory, skipping."
+          fi
+
+      # --no-codesign 不会生成 IPA，只产出 build/ios/iphoneos/Runner.app
+      - name: Build iOS without code signing
+        run: flutter build ios --${{ inputs.build_mode || 'release' }} --no-codesign
+
+      # 手动把 .app 包装成标准 IPA 结构：Payload/<App>.app
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP_PATH="$(find build/ios/iphoneos -maxdepth 1 -name '*.app' -type d -print -quit)"
+          if [ -z "$APP_PATH" ]; then
+            echo "::error::No .app found in build/ios/iphoneos"
+            exit 1
+          fi
+          APP_NAME="$(basename "$APP_PATH" .app)"
+          mkdir -p build/unsigned-ipa/Payload
+          rm -rf build/unsigned-ipa/Payload/*
+          cp -R "$APP_PATH" build/unsigned-ipa/Payload/
+          (cd build/unsigned-ipa && zip -qry "../${APP_NAME}-unsigned.ipa" Payload)
+          ls -lh "build/${APP_NAME}-unsigned.ipa"
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v7
+        with:
+          name: ios-unsigned-ipa
+          path: build/*.ipa
+          if-no-files-found: error
+          retention-days: 30
