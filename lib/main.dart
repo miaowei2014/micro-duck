@@ -310,21 +310,26 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
               style: Theme.of(context).textTheme.titleMedium,
             ),
             const SizedBox(height: 8),
-            Expanded(
-              child: Container(
-                decoration: BoxDecoration(
-                  border: Border.all(color: Colors.grey.shade400),
-                  borderRadius: BorderRadius.circular(8),
+            Flexible(
+              fit: FlexFit.loose,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 120),
+                child: Container(
+                  decoration: BoxDecoration(
+                    border: Border.all(color: Colors.grey.shade400),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  padding: const EdgeInsets.all(10),
+                  child: _sentLines.isEmpty
+                      ? const Center(
+                          child: Text('暂无记录，点击麦克风说话或输入文字后点「发送」'),
+                        )
+                      : ListView.builder(
+                          itemCount: _sentLines.length,
+                          itemBuilder: (context, index) =>
+                              Text(_sentLines[index]),
+                        ),
                 ),
-                padding: const EdgeInsets.all(10),
-                child: _sentLines.isEmpty
-                    ? const Center(
-                        child: Text('暂无记录，点击麦克风说话或输入文字后点「发送」'),
-                      )
-                    : ListView.builder(
-                        itemCount: _sentLines.length,
-                        itemBuilder: (context, index) => Text(_sentLines[index]),
-                      ),
               ),
             ),
           ],
