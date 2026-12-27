@@ -55,3 +55,6 @@ ios/*.xcworkspace/xcuserdata/
 ios/*.xcodeproj/xcuserdata/
 *.ipa
 *.app
+
+# 469MB 的 GGUF 模型不入库，CI 构建时从 ModelScope 下载并打包
+assets/models/*.gguf

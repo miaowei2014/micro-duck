@@ -1,4 +1,4 @@
-# flutter_application_1
+# duck-ctl
 
 A new Flutter project.
 

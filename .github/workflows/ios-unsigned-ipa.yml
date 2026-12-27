@@ -29,11 +29,21 @@ jobs:
   build-ios:
     name: Build unsigned IPA on macOS
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+
+      # 469MB 的 GGUF 模型不入库，构建时下载并随 App 打包
+      - name: Download Qwen2.5-0.5B GGUF model
+        run: |
+          set -euo pipefail
+          mkdir -p assets/models
+          curl -fL --retry 3 --retry-delay 2 \
+            -o assets/models/qwen2.5-0.5b-instruct-q4_k_m.gguf \
+            "https://modelscope.cn/models/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/master/qwen2.5-0.5b-instruct-q4_k_m.gguf"
+          ls -lh assets/models/qwen2.5-0.5b-instruct-q4_k_m.gguf
 
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
@@ -99,4 +109,5 @@ jobs:
           name: ios-unsigned-ipa
           path: build/*.ipa
           if-no-files-found: error
-          retention-days: 30
+          compression-level: 0
+          retention-days: 1
