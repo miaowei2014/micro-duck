@@ -5,7 +5,7 @@ import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 
 import 'ble_service_api.dart';
 
-/// 通过 BLE Nordic UART Service 把文字发到 duck 227，由其 Piper TTS 从扬声器播放。
+/// 自动使用手机当前蓝牙连接 duck-db21，通过 BLE NUS 把文字发给 227 扬声器。
 class BleSpeakerServiceImpl implements BleSpeakerService {
   static const String nusService = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
   static const String nusRx = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
@@ -13,7 +13,8 @@ class BleSpeakerServiceImpl implements BleSpeakerService {
 
   BluetoothDevice? _device;
   BluetoothCharacteristic? _rx;
-  String _status = '蓝牙未连接（点「连接蓝牙」连接 duck-db21）';
+  String _status = '蓝牙检测中…';
+  bool _hasError = false;
 
   @override
   String get status => _status;
@@ -22,15 +23,58 @@ class BleSpeakerServiceImpl implements BleSpeakerService {
   bool get isConnected => _device != null && _rx != null;
 
   @override
+  bool get hasError => _hasError;
+
+  Future<BluetoothCharacteristic?> _findNus(BluetoothDevice device) async {
+    final services = await device.discoverServices();
+    for (final s in services) {
+      if (s.uuid.toString().toLowerCase() == nusService) {
+        for (final c in s.characteristics) {
+          if (c.uuid.toString().toLowerCase() == nusRx) return c;
+        }
+      }
+    }
+    return null;
+  }
+
+  @override
   Future<void> connect() async {
     if (isConnected) return;
-    _status = '正在扫描 duck-db21…';
+    _hasError = false;
+    _status = '蓝牙检测中…';
+
     try {
+      // 1) 先看手机已连接的 BLE 设备是否包含 duck-db21
+      final connected = FlutterBluePlus.connectedDevices;
+      for (final dev in connected) {
+        final name = dev.platformName;
+        if (name.contains('duck')) {
+          final rx = await _findNus(dev);
+          if (rx != null) {
+            _device = dev;
+            _rx = rx;
+            _hasError = false;
+            _status = '蓝牙已连接：$duckName（正常，语音将由 duck 扬声器输出）';
+            return;
+          }
+        }
+      }
+
+      // 2) 手机连了别的蓝牙设备但没连 duck-db21 → 状态异常
+      final others = connected
+          .map((d) => d.platformName.isNotEmpty ? d.platformName : d.remoteId.str)
+          .where((n) => !n.contains('duck'))
+          .toList();
+      if (others.isNotEmpty) {
+        _hasError = true;
+        _status = '蓝牙异常：手机当前连接的是 ${others.join('、')}，请改连 $duckName';
+      }
+
+      // 3) 自动扫描并连接 duck-db21（无需用户点按钮）
       await FlutterBluePlus.startScan(
         withKeywords: ['duck'],
-        timeout: const Duration(seconds: 10),
+        timeout: const Duration(seconds: 8),
       );
-
       BluetoothDevice? found;
       final completer = Completer<void>();
       late StreamSubscription<List<ScanResult>> sub;
@@ -45,53 +89,43 @@ class BleSpeakerServiceImpl implements BleSpeakerService {
         }
         if (found != null && !completer.isCompleted) completer.complete();
       });
-      await completer.future.timeout(const Duration(seconds: 12));
+      await completer.future.timeout(const Duration(seconds: 10));
       await sub.cancel();
       await FlutterBluePlus.stopScan();
 
       final device = found;
       if (device == null) {
-        _status = '未找到 duck-db21（确认 227 开机且蓝牙已开）';
+        _hasError = true;
+        _status = '蓝牙异常：未发现 $duckName（请在手机系统蓝牙中连接 duck）';
         return;
       }
 
-      _status = '已发现 ${device.platformName}，正在连接…';
       await device.connect(
         license: License.nonprofit,
-        timeout: const Duration(seconds: 12),
+        timeout: const Duration(seconds: 10),
         autoConnect: false,
       );
-      final services = await device.discoverServices();
-      BluetoothCharacteristic? rx;
-      for (final s in services) {
-        if (s.uuid.toString().toLowerCase() == nusService) {
-          for (final c in s.characteristics) {
-            if (c.uuid.toString().toLowerCase() == nusRx) {
-              rx = c;
-              break;
-            }
-          }
-        }
-      }
+      final rx = await _findNus(device);
       if (rx == null) {
-        _status = '已连接但未找到 NUS 语音服务（请检查 227 ble-tts.service）';
+        _hasError = true;
+        _status = '蓝牙异常：已连 ${device.platformName} 但未找到语音服务（检查 227 ble-tts）';
         await device.disconnect();
         return;
       }
 
       _device = device;
       _rx = rx;
-      _status = '蓝牙已连接：${device.platformName} → duck 扬声器';
+      _hasError = false;
+      _status = '蓝牙已连接：$duckName（正常，语音将由 duck 扬声器输出）';
     } catch (e) {
-      _status = '蓝牙连接失败：$e';
+      _hasError = true;
+      _status = '蓝牙异常：$e';
     }
   }
 
   @override
   Future<bool> sendText(String text) async {
-    if (!isConnected) {
-      await connect();
-    }
+    if (!isConnected) await connect();
     final rx = _rx;
     if (rx == null) return false;
 
@@ -103,10 +137,10 @@ class BleSpeakerServiceImpl implements BleSpeakerService {
         await rx.write(bytes.sublist(i, end), withoutResponse: true);
         await Future<void>.delayed(const Duration(milliseconds: 20));
       }
-      _status = '已通过蓝牙发送给 duck（${bytes.length} 字节）';
       return true;
     } catch (e) {
-      _status = '蓝牙发送失败：$e';
+      _hasError = true;
+      _status = '蓝牙异常：发送失败 $e';
       return false;
     }
   }

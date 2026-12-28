@@ -1,8 +1,8 @@
 import 'ble_service_api.dart';
 
-/// Web 端不支持 BLE GATT 连接，仅保留占位。
+/// Web 端无法使用手机 BLE GATT 连接，仅保留占位。
 class BleSpeakerServiceImpl implements BleSpeakerService {
-  String _status = 'Web 模式不支持 BLE（请在 iOS App 中连接 duck）';
+  final String _status = '蓝牙异常：Web 端不支持 BLE，请使用 iOS App 连接 duck-db21';
 
   @override
   String get status => _status;
@@ -11,13 +11,11 @@ class BleSpeakerServiceImpl implements BleSpeakerService {
   bool get isConnected => false;
 
   @override
-  Future<void> connect() async {
-    _status = 'Web 模式不支持 BLE（请在 iOS App 中连接 duck）';
-  }
+  bool get hasError => true;
 
   @override
-  Future<bool> sendText(String text) async {
-    _status = 'Web 模式不支持 BLE（请在 iOS App 中连接 duck）';
-    return false;
-  }
+  Future<void> connect() async {}
+
+  @override
+  Future<bool> sendText(String text) async => false;
 }

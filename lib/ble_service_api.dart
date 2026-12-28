@@ -3,4 +3,5 @@ abstract class BleSpeakerService {
   Future<bool> sendText(String text);
   String get status;
   bool get isConnected;
+  bool get hasError;
 }
