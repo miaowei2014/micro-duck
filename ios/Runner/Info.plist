@@ -30,6 +30,10 @@
 	<string>需要麦克风权限以进行语音输入</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>需要语音识别权限以将语音转成文字并打印</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>需要通过蓝牙连接到 duck 设备以播放语音回复</string>
+	<key>NSBluetoothPeripheralUsageDescription</key>
+	<string>需要通过蓝牙连接到 duck 设备以播放语音回复</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

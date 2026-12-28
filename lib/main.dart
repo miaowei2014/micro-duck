@@ -1,6 +1,8 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 
+import 'ble_service.dart';
+import 'ble_service_api.dart';
 import 'model_service.dart';
 import 'model_service_api.dart';
 
@@ -37,6 +39,7 @@ class VoiceInputPage extends StatefulWidget {
 class _VoiceInputPageState extends State<VoiceInputPage> {
   final SpeechToText _speech = SpeechToText();
   final ModelService _model = createModelService();
+  final BleSpeakerService _ble = createBleSpeakerService();
   final TextEditingController _controller = TextEditingController();
   final List<String> _sentLines = <String>[];
 
@@ -212,11 +215,19 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
       final reply = await _model.ask(text);
       final answer = reply.trim().isEmpty ? '（模型返回为空）' : reply.trim();
       _sendLine('Qwen2.5：$answer');
+
+      final bleOk = await _ble.sendText(answer);
+      _sendLine(bleOk ? '蓝牙已发送 → duck 扬声器' : '蓝牙未发送：${_ble.status}');
     } catch (e) {
       _sendLine('Qwen2.5 回复失败：$e');
     } finally {
       if (mounted) setState(() => _isSending = false);
     }
+  }
+
+  Future<void> _connectBle() async {
+    await _ble.connect();
+    if (mounted) setState(() {});
   }
 
   @override
@@ -262,6 +273,11 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
               _model.status,
               style: Theme.of(context).textTheme.bodySmall,
             ),
+            const SizedBox(height: 4),
+            Text(
+              _ble.status,
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
             const SizedBox(height: 16),
             TextField(
               controller: _controller,
@@ -278,6 +294,11 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
               spacing: 12,
               runSpacing: 8,
               children: [
+                OutlinedButton.icon(
+                  onPressed: _connectBle,
+                  icon: const Icon(Icons.bluetooth),
+                  label: const Text('连接蓝牙'),
+                ),
                 ElevatedButton.icon(
                   onPressed: _toggleListening,
                   icon: Icon(
