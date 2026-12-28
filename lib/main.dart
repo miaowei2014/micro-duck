@@ -297,8 +297,24 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
                   ],
                 ),
               ),
-              const Spacer(),
-              // 输入文字框
+              // 清空记录按钮（位于发送记录与输入框之间）
+              Align(
+                alignment: Alignment.centerRight,
+                child: TextButton.icon(
+                  onPressed: _sentLines.isEmpty
+                      ? null
+                      : () => setState(() => _sentLines.clear()),
+                  icon: const Icon(Icons.delete_outline, size: 18),
+                  label: const Text('清空记录'),
+                  style: TextButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 4),
+              // 输入文字框（紧接发送记录区）
               TextField(
                 controller: _controller,
                 focusNode: _focusNode,
@@ -312,6 +328,7 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
                 maxLines: 3,
                 onSubmitted: (_) => _sendText(),
               ),
+              const Spacer(),
               const SizedBox(height: 12),
               // 语音输入 / 文本输入 模式切换 + 发送按钮
               Row(
