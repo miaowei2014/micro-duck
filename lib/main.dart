@@ -1,14 +1,17 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:speech_to_text/speech_to_text.dart';
+import 'package:webview_flutter/webview_flutter.dart';
 
 import 'ble_service.dart';
 import 'ble_service_api.dart';
-import 'camera_view.dart';
 import 'model_service.dart';
 import 'model_service_api.dart';
+import 'studio_service.dart';
 
 enum _InputMode { voice, text }
-enum _DisplayMode { records, video }
+enum _AppMode { text, video }
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -42,16 +45,25 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
   final SpeechToText _speech = SpeechToText();
   final ModelService _model = createModelService();
   final BleSpeakerService _ble = createBleSpeakerService();
+  final StudioService _studio = createStudioService();
   final TextEditingController _controller = TextEditingController();
   final FocusNode _focusNode = FocusNode();
   final List<String> _sentLines = <String>[];
 
+  StreamSubscription<String>? _studioSub;
   bool _speechReady = false;
   bool _isListening = false;
   bool _isSending = false;
   _InputMode _mode = _InputMode.voice;
-  _DisplayMode _displayMode = _DisplayMode.records;
+  _AppMode _appMode = _AppMode.text;
   String _speechStatus = '语音识别初始化中…';
+
+  // 视频模式状态
+  WebViewController? _webController;
+  bool _webLoading = false;
+  String? _webError;
+  String _videoStatus = '';
+  String? _pressedDir;
 
   @override
   void initState() {
@@ -60,6 +72,10 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
     _prepareModel();
     _ble.connect().then((_) {
       if (mounted) setState(() {});
+    });
+    _studioSub = _studio.messages.listen((message) {
+      if (!mounted) return;
+      setState(() => _videoStatus = message);
     });
   }
 
@@ -144,20 +160,34 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
     }
     if (!_speechReady) {
       _addLine('语音识别不可用，请切换到文本输入');
+      if (_appMode == _AppMode.video) {
+        setState(() => _videoStatus = '语音识别不可用');
+      }
       return;
     }
     try {
       setState(() {
         _isListening = true;
         _speechStatus = '语音：正在聆听中文…';
+        if (_appMode == _AppMode.video) _videoStatus = '正在聆听语音…';
       });
       await _speech.listen(
         onResult: (result) {
           final words = result.recognizedWords.trim();
           if (words.isEmpty || !mounted) return;
           if (result.finalResult) {
-            _appendInput(words);
-            setState(() => _speechStatus = '语音：已识别，点「发送」');
+            if (_appMode == _AppMode.video) {
+              setState(() {
+                _isListening = false;
+                _speechStatus = '语音：已识别 $words';
+                _videoStatus = '已识别：$words';
+              });
+              _speech.stop();
+              unawaited(_sendTextValue(words));
+            } else {
+              _appendInput(words);
+              setState(() => _speechStatus = '语音：已识别，点「发送」');
+            }
           } else {
             setState(() => _speechStatus = '语音：识别中 $words');
           }
@@ -192,6 +222,38 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
     }
   }
 
+  Future<void> _sendTextValue(String text) async {
+    if (_isSending) return;
+    final trimmed = text.trim();
+    if (trimmed.isEmpty) {
+      _addLine('（空输入，未发送）');
+      return;
+    }
+    _addLine('发送：$trimmed');
+    setState(() {
+      _isSending = true;
+      if (_appMode == _AppMode.video) _videoStatus = 'Qwen 思考中…';
+    });
+    try {
+      final reply = await _model.ask(trimmed);
+      final answer = reply.trim().isEmpty ? '（模型返回为空）' : reply.trim();
+      _addLine('Qwen2.5：$answer');
+
+      final bleOk = await _ble.sendText(answer);
+      _addLine(bleOk ? '蓝牙已发送 → duck 扬声器' : '蓝牙未发送：${_ble.status}');
+      if (mounted && _appMode == _AppMode.video) {
+        setState(() => _videoStatus = bleOk ? '已通过 duck 扬声器播报' : '蓝牙未发送：${_ble.status}');
+      }
+    } catch (e) {
+      _addLine('Qwen2.5 回复失败：$e');
+      if (mounted && _appMode == _AppMode.video) {
+        setState(() => _videoStatus = 'Qwen 回复失败');
+      }
+    } finally {
+      if (mounted) setState(() => _isSending = false);
+    }
+  }
+
   Future<void> _sendText() async {
     if (_isSending) return;
     final text = _controller.text.trim();
@@ -199,26 +261,116 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
       _addLine('（空输入，未发送）');
       return;
     }
-    _addLine('发送：$text');
     _controller.clear();
+    await _sendTextValue(text);
+  }
 
-    setState(() => _isSending = true);
-    try {
-      final reply = await _model.ask(text);
-      final answer = reply.trim().isEmpty ? '（模型返回为空）' : reply.trim();
-      _addLine('Qwen2.5：$answer');
-
-      final bleOk = await _ble.sendText(answer);
-      _addLine(bleOk ? '蓝牙已发送 → duck 扬声器' : '蓝牙未发送：${_ble.status}');
-    } catch (e) {
-      _addLine('Qwen2.5 回复失败：$e');
-    } finally {
-      if (mounted) setState(() => _isSending = false);
+  void _switchAppMode(_AppMode next) {
+    if (_appMode == next) return;
+    if (_isListening) {
+      _speech.stop();
     }
+    if (next == _AppMode.video) {
+      setState(() {
+        _appMode = _AppMode.video;
+        _isListening = false;
+        _webController = null;
+        _webLoading = true;
+        _webError = null;
+        _videoStatus = '正在连接摄像头…';
+        _speechStatus = '语音：中文就绪（zh_CN）';
+      });
+      unawaited(_studio.connect());
+      unawaited(_initVideoWebView());
+    } else {
+      unawaited(_studio.disconnect());
+      setState(() {
+        _appMode = _AppMode.text;
+        _isListening = false;
+        _pressedDir = null;
+        _webController = null;
+        _webLoading = false;
+        _webError = null;
+        _videoStatus = '';
+      });
+    }
+  }
+
+  Future<void> _initVideoWebView() async {
+    final token = await _studio.getToken();
+    if (!mounted || _appMode != _AppMode.video) return;
+    if (token != null) {
+      try {
+        await WebViewCookieManager().setCookie(WebViewCookie(
+          name: 'studio_session',
+          value: token,
+          domain: StudioConfig.host,
+          path: '/',
+        ));
+      } catch (e) {
+        debugPrint('[duck-ctl] webview cookie error: $e');
+      }
+    }
+    if (!mounted || _appMode != _AppMode.video) return;
+    final controller = WebViewController()
+      ..setJavaScriptMode(JavaScriptMode.unrestricted)
+      ..setBackgroundColor(Colors.black)
+      ..setNavigationDelegate(NavigationDelegate(
+        onPageFinished: (url) {
+          if (!mounted || _appMode != _AppMode.video) return;
+          setState(() {
+            _webLoading = false;
+            if (_videoStatus == '正在连接摄像头…') _videoStatus = '摄像头页面已加载';
+          });
+        },
+        onWebResourceError: (error) {
+          if (!mounted || _appMode != _AppMode.video) return;
+          if (error.isForMainFrame == false) return;
+          setState(() {
+            _webLoading = false;
+            _webError = '页面加载失败：${error.description}';
+          });
+        },
+      ));
+    try {
+      await controller.loadRequest(Uri.parse(StudioConfig.cameraPageUrl));
+    } catch (e) {
+      if (mounted && _appMode == _AppMode.video) {
+        setState(() {
+          _webLoading = false;
+          _webError = '页面加载失败：$e';
+        });
+      }
+      return;
+    }
+    if (!mounted || _appMode != _AppMode.video) return;
+    setState(() => _webController = controller);
+  }
+
+  void _retryVideoPage() {
+    setState(() {
+      _webController = null;
+      _webLoading = true;
+      _webError = null;
+      _videoStatus = '正在连接摄像头…';
+    });
+    unawaited(_initVideoWebView());
+  }
+
+  void _onDirDown(String dir, double vx, double vyaw) {
+    setState(() => _pressedDir = dir);
+    unawaited(_studio.startMove(vx: vx, vyaw: vyaw));
+  }
+
+  void _onDirUp(String dir) {
+    if (_pressedDir != null) setState(() => _pressedDir = null);
+    _studio.stopMove();
   }
 
   @override
   void dispose() {
+    _studioSub?.cancel();
+    _studio.dispose();
     _speech.cancel();
     _controller.dispose();
     _focusNode.dispose();
@@ -228,7 +380,6 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
   @override
   Widget build(BuildContext context) {
     final color = Theme.of(context).colorScheme;
-    final height = MediaQuery.sizeOf(context).height;
 
     return Scaffold(
       appBar: AppBar(
@@ -260,154 +411,275 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
                   ),
                 ],
               ),
-              const SizedBox(height: 10),
-              // 第二排到屏幕 50%：发送记录
-              SizedBox(
-                height: height * 0.5,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Text(
-                          _displayMode == _DisplayMode.records ? '发送记录' : 'duck 摄像头',
-                          style: Theme.of(context).textTheme.titleMedium,
-                        ),
-                        const Spacer(),
-                        TextButton.icon(
-                          onPressed: () => setState(() {
-                            _displayMode = _displayMode == _DisplayMode.records
-                                ? _DisplayMode.video
-                                : _DisplayMode.records;
-                          }),
-                          icon: Icon(
-                            _displayMode == _DisplayMode.records
-                                ? Icons.videocam
-                                : Icons.list_alt,
-                            size: 18,
-                          ),
-                          label: Text(_displayMode == _DisplayMode.records ? '视频' : '记录'),
-                          style: TextButton.styleFrom(
-                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                            minimumSize: Size.zero,
-                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                          ),
-                        ),
-                      ],
-                    ),
-                    if (_displayMode == _DisplayMode.records) ...[
-                      const SizedBox(height: 2),
-                      Text(
-                        '${_model.status} · $_speechStatus',
-                        style: Theme.of(context).textTheme.bodySmall,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ],
-                    const SizedBox(height: 8),
-                    Expanded(
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(8),
-                        child: _displayMode == _DisplayMode.video
-                            ? DuckCameraView(ble: _ble)
-                            : Container(
-                                decoration: BoxDecoration(
-                                  border: Border.all(color: Colors.grey.shade400),
-                                  borderRadius: BorderRadius.circular(8),
-                                ),
-                                padding: const EdgeInsets.all(10),
-                                child: _sentLines.isEmpty
-                                    ? const Center(
-                                        child: Text('暂无记录，输入文字或语音后点「发送」'),
-                                      )
-                                    : ListView.builder(
-                                        itemCount: _sentLines.length,
-                                        itemBuilder: (context, index) =>
-                                            Text(_sentLines[index]),
-                                      ),
-                              ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              // 清空记录按钮（位于发送记录与输入框之间）
-              Align(
-                alignment: Alignment.centerRight,
-                child: TextButton.icon(
-                  onPressed: (_sentLines.isEmpty || _displayMode == _DisplayMode.video)
-                      ? null
-                      : () => setState(() => _sentLines.clear()),
-                  icon: const Icon(Icons.delete_outline, size: 18),
-                  label: const Text('清空记录'),
-                  style: TextButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                    minimumSize: Size.zero,
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              const SizedBox(height: 8),
+              SegmentedButton<_AppMode>(
+                segments: const [
+                  ButtonSegment<_AppMode>(
+                    value: _AppMode.text,
+                    label: Text('文本模式'),
+                    icon: Icon(Icons.chat_outlined, size: 18),
                   ),
-                ),
-              ),
-              const SizedBox(height: 4),
-              // 输入文字框（紧接发送记录区）
-              TextField(
-                controller: _controller,
-                focusNode: _focusNode,
-                decoration: InputDecoration(
-                  labelText: _mode == _InputMode.voice
-                      ? '点下方「语音输入」说话，或在此编辑文字'
-                      : '输入文字',
-                  border: const OutlineInputBorder(),
-                ),
-                minLines: 1,
-                maxLines: 3,
-                onSubmitted: (_) => _sendText(),
-              ),
-              const Spacer(),
-              const SizedBox(height: 12),
-              // 语音输入 / 文本输入 模式切换 + 发送按钮
-              Row(
-                children: [
-                  ChoiceChip(
-                    label: Text(_isListening ? '停止聆听' : '语音输入'),
-                    avatar: Icon(
-                      _isListening ? Icons.stop : Icons.mic,
-                      size: 18,
-                      color: _isListening ? Colors.red : null,
-                    ),
-                    selected: _mode == _InputMode.voice,
-                    onSelected: (selected) {
-                      if (selected && _mode == _InputMode.voice) {
-                        _toggleListening();
-                      } else {
-                        _switchMode(_InputMode.voice);
-                      }
-                    },
-                  ),
-                  const SizedBox(width: 8),
-                  ChoiceChip(
-                    label: const Text('文本输入'),
-                    avatar: const Icon(Icons.keyboard, size: 18),
-                    selected: _mode == _InputMode.text,
-                    onSelected: (selected) {
-                      if (selected) _switchMode(_InputMode.text);
-                    },
-                  ),
-                  const Spacer(),
-                  ElevatedButton.icon(
-                    onPressed: _isSending ? null : _sendText,
-                    icon: _isSending
-                        ? const SizedBox(
-                            width: 16,
-                            height: 16,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Icon(Icons.send),
-                    label: Text(_isSending ? '处理中…' : '发送'),
+                  ButtonSegment<_AppMode>(
+                    value: _AppMode.video,
+                    label: Text('视频模式'),
+                    icon: Icon(Icons.videocam_outlined, size: 18),
                   ),
                 ],
+                selected: {_appMode},
+                onSelectionChanged: (selected) => _switchAppMode(selected.first),
+              ),
+              const SizedBox(height: 10),
+              Expanded(
+                child: _appMode == _AppMode.text
+                    ? _buildTextMode(context)
+                    : _buildVideoMode(context),
               ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTextMode(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text('发送记录', style: Theme.of(context).textTheme.titleMedium),
+        const SizedBox(height: 2),
+        Text(
+          '${_model.status} · $_speechStatus',
+          style: Theme.of(context).textTheme.bodySmall,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+        const SizedBox(height: 8),
+        Expanded(
+          child: Container(
+            decoration: BoxDecoration(
+              border: Border.all(color: Colors.grey.shade400),
+              borderRadius: BorderRadius.circular(8),
+            ),
+            padding: const EdgeInsets.all(10),
+            child: _sentLines.isEmpty
+                ? const Center(
+                    child: Text('暂无记录，输入文字或语音后点「发送」'),
+                  )
+                : ListView.builder(
+                    itemCount: _sentLines.length,
+                    itemBuilder: (context, index) => Text(_sentLines[index]),
+                  ),
+          ),
+        ),
+        Align(
+          alignment: Alignment.centerRight,
+          child: TextButton.icon(
+            onPressed: _sentLines.isEmpty ? null : () => setState(() => _sentLines.clear()),
+            icon: const Icon(Icons.delete_outline, size: 18),
+            label: const Text('清空记录'),
+            style: TextButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+              minimumSize: Size.zero,
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+          ),
+        ),
+        const SizedBox(height: 4),
+        TextField(
+          controller: _controller,
+          focusNode: _focusNode,
+          decoration: InputDecoration(
+            labelText: _mode == _InputMode.voice
+                ? '点下方「语音输入」说话，或在此编辑文字'
+                : '输入文字',
+            border: const OutlineInputBorder(),
+          ),
+          minLines: 1,
+          maxLines: 3,
+          onSubmitted: (_) => _sendText(),
+        ),
+        const SizedBox(height: 12),
+        Row(
+          children: [
+            ChoiceChip(
+              label: Text(_isListening ? '停止聆听' : '语音输入'),
+              avatar: Icon(
+                _isListening ? Icons.stop : Icons.mic,
+                size: 18,
+                color: _isListening ? Colors.red : null,
+              ),
+              selected: _mode == _InputMode.voice,
+              onSelected: (selected) {
+                if (selected && _mode == _InputMode.voice) {
+                  _toggleListening();
+                } else {
+                  _switchMode(_InputMode.voice);
+                }
+              },
+            ),
+            const SizedBox(width: 8),
+            ChoiceChip(
+              label: const Text('文本输入'),
+              avatar: const Icon(Icons.keyboard, size: 18),
+              selected: _mode == _InputMode.text,
+              onSelected: (selected) {
+                if (selected) _switchMode(_InputMode.text);
+              },
+            ),
+            const Spacer(),
+            ElevatedButton.icon(
+              onPressed: _isSending ? null : _sendText,
+              icon: _isSending
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.send),
+              label: Text(_isSending ? '处理中…' : '发送'),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _buildVideoMode(BuildContext context) {
+    final controller = _webController;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Expanded(
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(8),
+            child: Container(
+              color: Colors.black,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  if (controller != null) WebViewWidget(controller: controller),
+                  if (_webLoading || controller == null)
+                    const Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          CircularProgressIndicator(color: Colors.white),
+                          SizedBox(height: 10),
+                          Text('正在加载摄像头页面…', style: TextStyle(color: Colors.white70)),
+                        ],
+                      ),
+                    ),
+                  if (_webError != null)
+                    Container(
+                      color: Colors.black87,
+                      alignment: Alignment.center,
+                      padding: const EdgeInsets.all(16),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            _webError!,
+                            style: const TextStyle(color: Colors.white),
+                            textAlign: TextAlign.center,
+                          ),
+                          const SizedBox(height: 10),
+                          ElevatedButton(onPressed: _retryVideoPage, child: const Text('重试')),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: 6),
+        Text(
+          _videoStatus,
+          style: Theme.of(context).textTheme.bodySmall,
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+        ),
+        const SizedBox(height: 6),
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
+            _buildDirectionPad(context),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  ElevatedButton.icon(
+                    key: const Key('video_voice_button'),
+                    onPressed: _isSending ? null : _toggleListening,
+                    icon: Icon(_isListening ? Icons.stop : Icons.mic, color: _isListening ? Colors.red : null),
+                    label: Text(_isListening ? '停止聆听' : '语音输入'),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    _speechStatus,
+                    style: Theme.of(context).textTheme.bodySmall,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    textAlign: TextAlign.center,
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _buildDirectionPad(BuildContext context) {
+    return SizedBox(
+      width: 52 * 3,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _buildDirButton(context, 'up', Icons.keyboard_arrow_up, 0.25, 0, '前进'),
+          Row(
+            children: [
+              _buildDirButton(context, 'left', Icons.keyboard_arrow_left, 0, 1.0, '左转'),
+              const Spacer(),
+              _buildDirButton(context, 'right', Icons.keyboard_arrow_right, 0, -1.0, '右转'),
+            ],
+          ),
+          _buildDirButton(context, 'down', Icons.keyboard_arrow_down, -0.25, 0, '后退'),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDirButton(
+    BuildContext context,
+    String dir,
+    IconData icon,
+    double vx,
+    double vyaw,
+    String label,
+  ) {
+    final active = _pressedDir == dir;
+    final color = Theme.of(context).colorScheme;
+    return Semantics(
+      button: true,
+      label: label,
+      child: GestureDetector(
+        key: Key('dir_$dir'),
+        behavior: HitTestBehavior.opaque,
+        onTapDown: (_) => _onDirDown(dir, vx, vyaw),
+        onTapUp: (_) => _onDirUp(dir),
+        onTapCancel: () => _onDirUp(dir),
+        child: Container(
+          width: 52,
+          height: 52,
+          decoration: BoxDecoration(
+            color: active ? color.primary : Colors.grey.shade800.withValues(alpha: 0.9),
+            shape: BoxShape.circle,
+          ),
+          child: Icon(icon, size: 32, color: active ? color.onPrimary : Colors.white),
         ),
       ),
     );

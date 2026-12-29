@@ -14,9 +14,10 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('duck-ctl'), findsOneWidget);
+    expect(find.text('文本模式'), findsOneWidget);
+    expect(find.text('视频模式'), findsOneWidget);
     expect(find.text('发送记录'), findsOneWidget);
     expect(find.text('清空记录'), findsOneWidget);
-    expect(find.text('视频'), findsOneWidget);
     expect(find.text('语音输入'), findsOneWidget);
     expect(find.text('文本输入'), findsOneWidget);
     expect(find.text('发送'), findsOneWidget);

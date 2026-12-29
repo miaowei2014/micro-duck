@@ -8,18 +8,17 @@ import 'ble_service_api.dart';
 
 /// 自动使用手机当前蓝牙连接 duck-db21：
 /// - 文字经 NUS RX 发给 227 扬声器
-/// - 摄像头 JPEG 帧经 NUS TX 通知回传到 App
+///
+/// 不再自动开启 NUS TX 通知（BLE 视频流）：duck-camera.service 会因此长期占用
+/// /dev/video0，导致 Studio `/#/camera` 的 mediad WebRTC 采集报设备忙。
 class BleSpeakerServiceImpl implements BleSpeakerService {
   static const String nusService = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
   static const String nusRx = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
-  static const String nusTx = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
   static const String duckName = 'duck-db21';
 
   BluetoothDevice? _device;
   BluetoothCharacteristic? _rx;
-  StreamSubscription<List<int>>? _notifySub;
   final StreamController<Uint8List> _frames = StreamController<Uint8List>.broadcast();
-  final List<int> _jpegBuf = <int>[];
 
   String _status = '蓝牙检测中…';
   bool _hasError = false;
@@ -36,59 +35,24 @@ class BleSpeakerServiceImpl implements BleSpeakerService {
   @override
   Stream<Uint8List> get cameraFrames => _frames.stream;
 
-  Future<({BluetoothCharacteristic? rx, BluetoothCharacteristic? tx})> _findNus(
-      BluetoothDevice device) async {
+  Future<BluetoothCharacteristic?> _findNusRx(BluetoothDevice device) async {
     final services = await device.discoverServices();
-    BluetoothCharacteristic? rx;
-    BluetoothCharacteristic? tx;
     for (final s in services) {
-      if (s.uuid.toString().toLowerCase() == nusService) {
-        for (final c in s.characteristics) {
-          final u = c.uuid.toString().toLowerCase();
-          if (u == nusRx) rx = c;
-          if (u == nusTx) tx = c;
-        }
+      if (s.uuid.toString().toLowerCase() != nusService) continue;
+      for (final c in s.characteristics) {
+        if (c.uuid.toString().toLowerCase() == nusRx) return c;
       }
     }
-    return (rx: rx, tx: tx);
-  }
-
-  Future<void> _startVideo(BluetoothCharacteristic tx) async {
-    try {
-      if (!tx.isNotifying) {
-        await tx.setNotifyValue(true);
-      }
-      await _notifySub?.cancel();
-      _jpegBuf.clear();
-      _notifySub = tx.onValueReceived.listen((chunk) {
-        _jpegBuf.addAll(chunk);
-        // JPEG: SOI FFD8 ... EOI FFD9
-        final len = _jpegBuf.length;
-        if (len > 2 && _jpegBuf[0] == 0xFF && _jpegBuf[1] == 0xD8) {
-          for (var i = 3; i < len; i++) {
-            if (_jpegBuf[i - 1] == 0xFF && _jpegBuf[i] == 0xD9) {
-              final frame = Uint8List.fromList(_jpegBuf.sublist(0, i + 1));
-              _jpegBuf.clear();
-              if (!_frames.isClosed) _frames.add(frame);
-              break;
-            }
-          }
-        }
-        if (_jpegBuf.length > 65536) _jpegBuf.clear();
-      });
-    } catch (e) {
-      debugPrint('[duck-ctl] BLE video notify failed: $e');
-    }
+    return null;
   }
 
   Future<void> _bind(BluetoothDevice device) async {
-    final chrs = await _findNus(device);
-    if (chrs.rx == null) return;
+    final rx = await _findNusRx(device);
+    if (rx == null) return;
     _device = device;
-    _rx = chrs.rx;
+    _rx = rx;
     _hasError = false;
-    _status = '蓝牙已连接：$duckName（正常，语音/视频经蓝牙传输）';
-    if (chrs.tx != null) await _startVideo(chrs.tx!);
+    _status = '蓝牙已连接：$duckName（正常，语音经蓝牙传输）';
   }
 
   @override
