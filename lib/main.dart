@@ -3,10 +3,12 @@ import 'package:speech_to_text/speech_to_text.dart';
 
 import 'ble_service.dart';
 import 'ble_service_api.dart';
+import 'camera_view.dart';
 import 'model_service.dart';
 import 'model_service_api.dart';
 
 enum _InputMode { voice, text }
+enum _DisplayMode { records, video }
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -48,6 +50,7 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
   bool _isListening = false;
   bool _isSending = false;
   _InputMode _mode = _InputMode.voice;
+  _DisplayMode _displayMode = _DisplayMode.records;
   String _speechStatus = '语音识别初始化中…';
 
   @override
@@ -264,33 +267,64 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      '发送记录',
-                      style: Theme.of(context).textTheme.titleMedium,
+                    Row(
+                      children: [
+                        Text(
+                          _displayMode == _DisplayMode.records ? '发送记录' : 'duck 摄像头',
+                          style: Theme.of(context).textTheme.titleMedium,
+                        ),
+                        const Spacer(),
+                        TextButton.icon(
+                          onPressed: () => setState(() {
+                            _displayMode = _displayMode == _DisplayMode.records
+                                ? _DisplayMode.video
+                                : _DisplayMode.records;
+                          }),
+                          icon: Icon(
+                            _displayMode == _DisplayMode.records
+                                ? Icons.videocam
+                                : Icons.list_alt,
+                            size: 18,
+                          ),
+                          label: Text(_displayMode == _DisplayMode.records ? '视频' : '记录'),
+                          style: TextButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                            minimumSize: Size.zero,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                        ),
+                      ],
                     ),
-                    const SizedBox(height: 2),
-                    Text(
-                      '${_model.status} · $_speechStatus',
-                      style: Theme.of(context).textTheme.bodySmall,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
+                    if (_displayMode == _DisplayMode.records) ...[
+                      const SizedBox(height: 2),
+                      Text(
+                        '${_model.status} · $_speechStatus',
+                        style: Theme.of(context).textTheme.bodySmall,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
                     const SizedBox(height: 8),
                     Expanded(
-                      child: Container(
-                        decoration: BoxDecoration(
-                          border: Border.all(color: Colors.grey.shade400),
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                        padding: const EdgeInsets.all(10),
-                        child: _sentLines.isEmpty
-                            ? const Center(
-                                child: Text('暂无记录，输入文字或语音后点「发送」'),
-                              )
-                            : ListView.builder(
-                                itemCount: _sentLines.length,
-                                itemBuilder: (context, index) =>
-                                    Text(_sentLines[index]),
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(8),
+                        child: _displayMode == _DisplayMode.video
+                            ? const DuckCameraView()
+                            : Container(
+                                decoration: BoxDecoration(
+                                  border: Border.all(color: Colors.grey.shade400),
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                                padding: const EdgeInsets.all(10),
+                                child: _sentLines.isEmpty
+                                    ? const Center(
+                                        child: Text('暂无记录，输入文字或语音后点「发送」'),
+                                      )
+                                    : ListView.builder(
+                                        itemCount: _sentLines.length,
+                                        itemBuilder: (context, index) =>
+                                            Text(_sentLines[index]),
+                                      ),
                               ),
                       ),
                     ),
@@ -301,7 +335,7 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
               Align(
                 alignment: Alignment.centerRight,
                 child: TextButton.icon(
-                  onPressed: _sentLines.isEmpty
+                  onPressed: (_sentLines.isEmpty || _displayMode == _DisplayMode.video)
                       ? null
                       : () => setState(() => _sentLines.clear()),
                   icon: const Icon(Icons.delete_outline, size: 18),

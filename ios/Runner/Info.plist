@@ -34,6 +34,11 @@
 	<string>需要通过蓝牙连接到 duck 设备以播放语音回复</string>
 	<key>NSBluetoothPeripheralUsageDescription</key>
 	<string>需要通过蓝牙连接到 duck 设备以播放语音回复</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
