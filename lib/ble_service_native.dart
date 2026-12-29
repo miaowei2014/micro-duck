@@ -6,10 +6,11 @@ import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 
 import 'ble_service_api.dart';
 
-/// 自动使用手机当前蓝牙连接 duck-db21：
-/// - 文字经 NUS RX 发给 227 扬声器
+/// 蓝牙连接与 NUS 文本发送：
+/// - 支持扫描当前可见 BLE 设备、选择目标设备、快速连接目标设备
+/// - 文字经 NUS RX 发给 duck 扬声器
 ///
-/// 不再自动开启 NUS TX 通知（BLE 视频流）：duck-camera.service 会因此长期占用
+/// 不自动开启 NUS TX 通知（BLE 视频流）：duck-camera.service 会因此长期占用
 /// /dev/video0，导致 Studio `/#/camera` 的 mediad WebRTC 采集报设备忙。
 class BleSpeakerServiceImpl implements BleSpeakerService {
   static const String nusService = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
@@ -22,6 +23,7 @@ class BleSpeakerServiceImpl implements BleSpeakerService {
 
   String _status = '蓝牙检测中…';
   bool _hasError = false;
+  BleDeviceInfo? _targetDevice;
 
   @override
   String get status => _status;
@@ -35,6 +37,17 @@ class BleSpeakerServiceImpl implements BleSpeakerService {
   @override
   Stream<Uint8List> get cameraFrames => _frames.stream;
 
+  @override
+  BleDeviceInfo? get targetDevice => _targetDevice;
+
+  @override
+  void setTargetDevice(BleDeviceInfo device) {
+    _targetDevice = device;
+    if (!isConnected) {
+      _status = '已选择蓝牙：${device.name}';
+    }
+  }
+
   Future<BluetoothCharacteristic?> _findNusRx(BluetoothDevice device) async {
     final services = await device.discoverServices();
     for (final s in services) {
@@ -46,79 +59,132 @@ class BleSpeakerServiceImpl implements BleSpeakerService {
     return null;
   }
 
-  Future<void> _bind(BluetoothDevice device) async {
+  Future<void> _bind(BluetoothDevice device, String displayName) async {
+    final name = displayName.trim().isEmpty
+        ? (device.platformName.isNotEmpty ? device.platformName : duckName)
+        : displayName.trim();
     final rx = await _findNusRx(device);
     if (rx == null) return;
     _device = device;
     _rx = rx;
     _hasError = false;
-    _status = '蓝牙已连接：$duckName（正常，语音经蓝牙传输）';
+    _targetDevice = BleDeviceInfo(id: device.remoteId.str, name: name);
+    _status = '蓝牙已连接：$name（正常，语音经蓝牙传输）';
+  }
+
+  @override
+  Future<List<BleDeviceInfo>> scanDevices({
+    Duration timeout = const Duration(seconds: 6),
+  }) async {
+    final found = <String, BleDeviceInfo>{};
+    StreamSubscription<List<ScanResult>>? sub;
+    try {
+      try {
+        await FlutterBluePlus.stopScan();
+      } catch (_) {
+        // 没有正在扫描时忽略
+      }
+      sub = FlutterBluePlus.scanResults.listen((results) {
+        for (final r in results) {
+          final platformName = r.device.platformName.trim();
+          final advName = r.advertisementData.advName.trim();
+          final name = platformName.isNotEmpty ? platformName : advName;
+          final id = r.device.remoteId.str;
+          final existing = found[id];
+          final info = BleDeviceInfo(
+            id: id,
+            name: name.isNotEmpty ? name : id,
+            rssi: r.rssi,
+          );
+          if (existing == null || r.rssi > existing.rssi) {
+            found[id] = info;
+          }
+        }
+      });
+      await FlutterBluePlus.startScan(timeout: timeout);
+      await Future<void>.delayed(timeout + const Duration(milliseconds: 600));
+      await FlutterBluePlus.stopScan();
+    } catch (e) {
+      _hasError = true;
+      _status = '蓝牙异常：扫描失败 $e';
+      rethrow;
+    } finally {
+      await sub?.cancel();
+    }
+    final devices = found.values.toList()
+      ..sort((a, b) => b.rssi.compareTo(a.rssi));
+    return devices;
+  }
+
+  Future<bool> _connectAndBind(BluetoothDevice device, String displayName) async {
+    try {
+      if (!device.isConnected) {
+        await device.connect(
+          license: License.nonprofit,
+          timeout: const Duration(seconds: 10),
+          autoConnect: false,
+        );
+      }
+      await _bind(device, displayName);
+      if (isConnected) return true;
+      _hasError = true;
+      _status = '蓝牙异常：已连 $displayName 但未找到语音服务（检查 ble-tts NUS 服务）';
+      try {
+        await device.disconnect();
+      } catch (_) {
+        // 忽略断开异常
+      }
+      return false;
+    } catch (e) {
+      _hasError = true;
+      _status = '蓝牙异常：连接 $displayName 失败 $e';
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> connectTo(BleDeviceInfo device) async {
+    _targetDevice = device;
+    _hasError = false;
+    _status = '蓝牙连接中：${device.name}…';
+    final target = BluetoothDevice.fromId(device.id);
+    return _connectAndBind(target, device.name);
   }
 
   @override
   Future<void> connect() async {
     if (isConnected) return;
+    final selected = _targetDevice;
+    if (selected != null) {
+      await connectTo(selected);
+      return;
+    }
     _hasError = false;
     _status = '蓝牙检测中…';
-
     try {
       final connected = FlutterBluePlus.connectedDevices;
       for (final dev in connected) {
-        if (dev.platformName.contains('duck')) {
-          await _bind(dev);
-          if (isConnected) return;
+        final name = dev.platformName.isNotEmpty ? dev.platformName : duckName;
+        if (name.toLowerCase().contains('duck')) {
+          if (await _connectAndBind(dev, name)) return;
         }
       }
 
-      final others = connected
-          .map((d) => d.platformName.isNotEmpty ? d.platformName : d.remoteId.str)
-          .where((n) => !n.contains('duck'))
-          .toList();
-      if (others.isNotEmpty) {
-        _hasError = true;
-        _status = '蓝牙异常：手机当前连接的是 ${others.join('、')}，请改连 $duckName';
-      }
-
-      await FlutterBluePlus.startScan(
-        withKeywords: ['duck'],
-        timeout: const Duration(seconds: 8),
-      );
-      BluetoothDevice? found;
-      final completer = Completer<void>();
-      late StreamSubscription<List<ScanResult>> sub;
-      sub = FlutterBluePlus.scanResults.listen((results) {
-        for (final r in results) {
-          final name = r.device.platformName;
-          final advName = r.advertisementData.advName;
-          if (name.contains('duck') || advName.contains('duck')) {
-            found = r.device;
-            break;
-          }
+      final devices = await scanDevices(timeout: const Duration(seconds: 6));
+      BleDeviceInfo? duck;
+      for (final d in devices) {
+        if (d.name.toLowerCase().contains('duck')) {
+          duck = d;
+          break;
         }
-        if (found != null && !completer.isCompleted) completer.complete();
-      });
-      await completer.future.timeout(const Duration(seconds: 10));
-      await sub.cancel();
-      await FlutterBluePlus.stopScan();
-
-      final device = found;
-      if (device == null) {
+      }
+      if (duck == null) {
         _hasError = true;
-        _status = '蓝牙异常：未发现 $duckName（请在手机系统蓝牙中连接 duck）';
+        _status = '蓝牙异常：未发现 duck 设备（可点「扫描」手动选择）';
         return;
       }
-
-      await device.connect(
-        license: License.nonprofit,
-        timeout: const Duration(seconds: 10),
-        autoConnect: false,
-      );
-      await _bind(device);
-      if (!isConnected) {
-        _hasError = true;
-        _status = '蓝牙异常：已连 ${device.platformName} 但未找到语音服务（检查 227 ble-tts）';
-        await device.disconnect();
-      }
+      _targetDevice = duck;
+      await connectTo(duck);
     } catch (e) {
       _hasError = true;
       _status = '蓝牙异常：$e';

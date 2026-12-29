@@ -57,6 +57,10 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
   _InputMode _mode = _InputMode.voice;
   _AppMode _appMode = _AppMode.text;
   String _speechStatus = '语音识别初始化中…';
+  BleDeviceInfo? _selectedDevice;
+  bool _bleBusy = false;
+
+  bool get _canQuickConnect => !_bleBusy && (_selectedDevice != null || !_ble.isConnected);
 
   // 视频模式状态
   WebViewController? _webController;
@@ -86,6 +90,33 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
       debugPrint('[duck-ctl] model prepare error: $e');
     }
     if (mounted) setState(() {});
+  }
+
+  Future<void> _openBleScanDialog() async {
+    final selected = await showDialog<BleDeviceInfo>(
+      context: context,
+      builder: (dialogContext) => _BleScanDialog(ble: _ble),
+    );
+    if (selected == null) return;
+    _ble.setTargetDevice(selected);
+    if (mounted) {
+      setState(() => _selectedDevice = selected);
+    }
+  }
+
+  Future<void> _quickConnectBle() async {
+    if (_bleBusy) return;
+    setState(() => _bleBusy = true);
+    try {
+      final target = _selectedDevice;
+      if (target != null) {
+        await _ble.connectTo(target);
+      } else {
+        await _ble.connect();
+      }
+    } finally {
+      if (mounted) setState(() => _bleBusy = false);
+    }
   }
 
   Future<void> _initSpeech() async {
@@ -392,7 +423,7 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              // 第一行：只显示蓝牙状态，不提供连接按钮
+              // 蓝牙状态行
               Row(
                 children: [
                   Icon(
@@ -407,6 +438,54 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
                         color: _ble.hasError ? Colors.red[800] : Colors.green[800],
                         fontWeight: FontWeight.w500,
                       ),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              // 目标蓝牙 + 扫描 / 连接按钮
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      _selectedDevice == null
+                          ? '未选择蓝牙（默认自动查找 duck）'
+                          : '目标蓝牙：${_selectedDevice!.name}',
+                      style: Theme.of(context).textTheme.bodySmall,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  OutlinedButton.icon(
+                    key: const Key('ble_scan_button'),
+                    onPressed: _bleBusy ? null : _openBleScanDialog,
+                    icon: const Icon(Icons.search, size: 16),
+                    label: const Text('扫描'),
+                    style: OutlinedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                      minimumSize: const Size(0, 32),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  ElevatedButton.icon(
+                    key: const Key('ble_connect_button'),
+                    onPressed: _canQuickConnect ? _quickConnectBle : null,
+                    icon: _bleBusy
+                        ? const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.bluetooth_searching, size: 16),
+                    label: const Text('连接'),
+                    style: ElevatedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                      minimumSize: const Size(0, 32),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                     ),
                   ),
                 ],
@@ -682,6 +761,115 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
           child: Icon(icon, size: 32, color: active ? color.onPrimary : Colors.white),
         ),
       ),
+    );
+  }
+}
+
+class _BleScanDialog extends StatefulWidget {
+  const _BleScanDialog({required this.ble});
+
+  final BleSpeakerService ble;
+
+  @override
+  State<_BleScanDialog> createState() => _BleScanDialogState();
+}
+
+class _BleScanDialogState extends State<_BleScanDialog> {
+  List<BleDeviceInfo> _devices = const <BleDeviceInfo>[];
+  bool _scanning = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _refresh();
+  }
+
+  Future<void> _refresh() async {
+    if (_scanning) return;
+    setState(() {
+      _scanning = true;
+      _error = null;
+    });
+    try {
+      final devices = await widget.ble.scanDevices(timeout: const Duration(seconds: 6));
+      if (!mounted) return;
+      setState(() {
+        _devices = devices;
+        _scanning = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _error = '扫描失败：$e';
+        _scanning = false;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Row(
+        children: [
+          const Expanded(child: Text('选择蓝牙设备')),
+          TextButton.icon(
+            key: const Key('ble_refresh_button'),
+            onPressed: _scanning ? null : _refresh,
+            icon: const Icon(Icons.refresh, size: 18),
+            label: const Text('刷新'),
+          ),
+        ],
+      ),
+      content: SizedBox(
+        width: 320,
+        height: 360,
+        child: _scanning
+            ? const Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    CircularProgressIndicator(),
+                    SizedBox(height: 10),
+                    Text('正在扫描附近蓝牙…'),
+                  ],
+                ),
+              )
+            : _error != null
+                ? Center(child: Text(_error!, textAlign: TextAlign.center))
+                : _devices.isEmpty
+                    ? const Center(child: Text('未发现蓝牙设备，点右上角「刷新」重试'))
+                    : ListView.separated(
+                        itemCount: _devices.length,
+                        separatorBuilder: (_, _) => const Divider(height: 1),
+                        itemBuilder: (context, index) {
+                          final d = _devices[index];
+                          final rssi = d.rssi == -127 ? '' : '  RSSI ${d.rssi}';
+                          return ListTile(
+                            key: ValueKey('ble_item_${d.id}'),
+                            dense: true,
+                            leading: const Icon(Icons.bluetooth, size: 20),
+                            title: Text(
+                              d.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            subtitle: Text(
+                              '${d.id}$rssi',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            onTap: () => Navigator.of(context).pop(d),
+                          );
+                        },
+                      ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+      ],
     );
   }
 }

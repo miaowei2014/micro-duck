@@ -21,6 +21,9 @@ void main() {
     expect(find.text('语音输入'), findsOneWidget);
     expect(find.text('文本输入'), findsOneWidget);
     expect(find.text('发送'), findsOneWidget);
+    expect(find.text('扫描'), findsOneWidget);
+    expect(find.text('连接'), findsOneWidget);
+    expect(find.textContaining('未选择蓝牙'), findsOneWidget);
     expect(find.byType(TextField), findsOneWidget);
     expect(find.text('连接蓝牙'), findsNothing);
 
