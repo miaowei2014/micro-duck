@@ -1,18 +1,26 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 
 import 'ble_service_api.dart';
 
-/// 自动使用手机当前蓝牙连接 duck-db21，通过 BLE NUS 把文字发给 227 扬声器。
+/// 自动使用手机当前蓝牙连接 duck-db21：
+/// - 文字经 NUS RX 发给 227 扬声器
+/// - 摄像头 JPEG 帧经 NUS TX 通知回传到 App
 class BleSpeakerServiceImpl implements BleSpeakerService {
   static const String nusService = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
   static const String nusRx = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
+  static const String nusTx = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
   static const String duckName = 'duck-db21';
 
   BluetoothDevice? _device;
   BluetoothCharacteristic? _rx;
+  StreamSubscription<List<int>>? _notifySub;
+  final StreamController<Uint8List> _frames = StreamController<Uint8List>.broadcast();
+  final List<int> _jpegBuf = <int>[];
+
   String _status = '蓝牙检测中…';
   bool _hasError = false;
 
@@ -25,16 +33,62 @@ class BleSpeakerServiceImpl implements BleSpeakerService {
   @override
   bool get hasError => _hasError;
 
-  Future<BluetoothCharacteristic?> _findNus(BluetoothDevice device) async {
+  @override
+  Stream<Uint8List> get cameraFrames => _frames.stream;
+
+  Future<({BluetoothCharacteristic? rx, BluetoothCharacteristic? tx})> _findNus(
+      BluetoothDevice device) async {
     final services = await device.discoverServices();
+    BluetoothCharacteristic? rx;
+    BluetoothCharacteristic? tx;
     for (final s in services) {
       if (s.uuid.toString().toLowerCase() == nusService) {
         for (final c in s.characteristics) {
-          if (c.uuid.toString().toLowerCase() == nusRx) return c;
+          final u = c.uuid.toString().toLowerCase();
+          if (u == nusRx) rx = c;
+          if (u == nusTx) tx = c;
         }
       }
     }
-    return null;
+    return (rx: rx, tx: tx);
+  }
+
+  Future<void> _startVideo(BluetoothCharacteristic tx) async {
+    try {
+      if (!tx.isNotifying) {
+        await tx.setNotifyValue(true);
+      }
+      await _notifySub?.cancel();
+      _jpegBuf.clear();
+      _notifySub = tx.onValueReceived.listen((chunk) {
+        _jpegBuf.addAll(chunk);
+        // JPEG: SOI FFD8 ... EOI FFD9
+        final len = _jpegBuf.length;
+        if (len > 2 && _jpegBuf[0] == 0xFF && _jpegBuf[1] == 0xD8) {
+          for (var i = 3; i < len; i++) {
+            if (_jpegBuf[i - 1] == 0xFF && _jpegBuf[i] == 0xD9) {
+              final frame = Uint8List.fromList(_jpegBuf.sublist(0, i + 1));
+              _jpegBuf.clear();
+              if (!_frames.isClosed) _frames.add(frame);
+              break;
+            }
+          }
+        }
+        if (_jpegBuf.length > 65536) _jpegBuf.clear();
+      });
+    } catch (e) {
+      debugPrint('[duck-ctl] BLE video notify failed: $e');
+    }
+  }
+
+  Future<void> _bind(BluetoothDevice device) async {
+    final chrs = await _findNus(device);
+    if (chrs.rx == null) return;
+    _device = device;
+    _rx = chrs.rx;
+    _hasError = false;
+    _status = '蓝牙已连接：$duckName（正常，语音/视频经蓝牙传输）';
+    if (chrs.tx != null) await _startVideo(chrs.tx!);
   }
 
   @override
@@ -44,23 +98,14 @@ class BleSpeakerServiceImpl implements BleSpeakerService {
     _status = '蓝牙检测中…';
 
     try {
-      // 1) 先看手机已连接的 BLE 设备是否包含 duck-db21
       final connected = FlutterBluePlus.connectedDevices;
       for (final dev in connected) {
-        final name = dev.platformName;
-        if (name.contains('duck')) {
-          final rx = await _findNus(dev);
-          if (rx != null) {
-            _device = dev;
-            _rx = rx;
-            _hasError = false;
-            _status = '蓝牙已连接：$duckName（正常，语音将由 duck 扬声器输出）';
-            return;
-          }
+        if (dev.platformName.contains('duck')) {
+          await _bind(dev);
+          if (isConnected) return;
         }
       }
 
-      // 2) 手机连了别的蓝牙设备但没连 duck-db21 → 状态异常
       final others = connected
           .map((d) => d.platformName.isNotEmpty ? d.platformName : d.remoteId.str)
           .where((n) => !n.contains('duck'))
@@ -70,7 +115,6 @@ class BleSpeakerServiceImpl implements BleSpeakerService {
         _status = '蓝牙异常：手机当前连接的是 ${others.join('、')}，请改连 $duckName';
       }
 
-      // 3) 自动扫描并连接 duck-db21（无需用户点按钮）
       await FlutterBluePlus.startScan(
         withKeywords: ['duck'],
         timeout: const Duration(seconds: 8),
@@ -105,18 +149,12 @@ class BleSpeakerServiceImpl implements BleSpeakerService {
         timeout: const Duration(seconds: 10),
         autoConnect: false,
       );
-      final rx = await _findNus(device);
-      if (rx == null) {
+      await _bind(device);
+      if (!isConnected) {
         _hasError = true;
         _status = '蓝牙异常：已连 ${device.platformName} 但未找到语音服务（检查 227 ble-tts）';
         await device.disconnect();
-        return;
       }
-
-      _device = device;
-      _rx = rx;
-      _hasError = false;
-      _status = '蓝牙已连接：$duckName（正常，语音将由 duck 扬声器输出）';
     } catch (e) {
       _hasError = true;
       _status = '蓝牙异常：$e';

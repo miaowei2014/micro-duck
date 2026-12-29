@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'ble_service_api.dart';
 
 /// Web 端无法使用手机 BLE GATT 连接，仅保留占位。
@@ -12,6 +14,9 @@ class BleSpeakerServiceImpl implements BleSpeakerService {
 
   @override
   bool get hasError => true;
+
+  @override
+  Stream<Uint8List>? get cameraFrames => null;
 
   @override
   Future<void> connect() async {}

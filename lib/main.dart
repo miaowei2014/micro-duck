@@ -309,7 +309,7 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
                       child: ClipRRect(
                         borderRadius: BorderRadius.circular(8),
                         child: _displayMode == _DisplayMode.video
-                            ? const DuckCameraView()
+                            ? DuckCameraView(ble: _ble)
                             : Container(
                                 decoration: BoxDecoration(
                                   border: Border.all(color: Colors.grey.shade400),
