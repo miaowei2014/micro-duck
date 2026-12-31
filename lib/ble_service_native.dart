@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 
+import 'adpcm.dart';
 import 'ble_service_api.dart';
 
 /// 蓝牙连接与 NUS 文本发送：
@@ -226,8 +227,13 @@ class BleSpeakerServiceImpl implements BleSpeakerService {
     if (rx == null) return false;
     if (pcmS16le.isEmpty || sampleRate <= 0) return false;
     try {
-      // START 帧：0xA5 01 [rate u32 LE] [channels u8]（duck 端清队列开新会话）
-      final start = Uint8List(7);
+      // 压缩：IMA ADPCM 4bit（16k S16 = 32KB/s → 8KB/s）。iOS BLE
+      // withoutResponse 实测只有 ~16.5KB/s，不压缩播放必断续。
+      final adpcm = ImaAdpcmEncoder().encode(pcmS16le);
+
+      // START 帧：0xA5 01 [rate u32 LE] [channels u8] [codec u8]
+      // codec: 0 = PCM S16_LE（旧版，缺省），1 = IMA ADPCM 4bit。
+      final start = Uint8List(8);
       start[0] = 0xA5;
       start[1] = 0x01;
       start[2] = sampleRate & 0xFF;
@@ -235,22 +241,22 @@ class BleSpeakerServiceImpl implements BleSpeakerService {
       start[4] = (sampleRate >> 16) & 0xFF;
       start[5] = (sampleRate >> 24) & 0xFF;
       start[6] = 1; // mono
+      start[7] = 1; // codec: IMA ADPCM
       await rx.write(start, withoutResponse: true);
 
-      // DATA 帧：0xA5 02 + ≤178 字节（偶数字节，保证采样对齐；
-      // 180 字节整帧 ≤ iOS 协商的 ATT MTU 185-3）。
+      // DATA 帧：0xA5 02 + ≤178 字节。
+      // 180 字节整帧 ≤ iOS 协商的 ATT MTU 185-3。
       const payloadSize = 178;
-      for (var i = 0; i < pcmS16le.length; i += payloadSize) {
-        final end = (i + payloadSize < pcmS16le.length)
+      for (var i = 0; i < adpcm.length; i += payloadSize) {
+        final end = (i + payloadSize < adpcm.length)
             ? i + payloadSize
-            : pcmS16le.length;
+            : adpcm.length;
         final frame = Uint8List(2 + (end - i));
         frame[0] = 0xA5;
         frame[1] = 0x02;
-        frame.setRange(2, frame.length, pcmS16le, i);
+        frame.setRange(2, frame.length, adpcm, i);
         await rx.write(frame, withoutResponse: true);
-        // 限速约 90 KB/s：给 iOS CoreBluetooth 写缓冲留余量并让出事件循环，
-        // 实际吞吐以 BLE 链路为准（16 kHz 单声道仅需 32 KB/s）。
+        // 少量让出事件循环；ADPCM 仅需 8 KB/s，链路 16.5 KB/s 有 2 倍余量。
         await Future<void>.delayed(const Duration(milliseconds: 1));
       }
 

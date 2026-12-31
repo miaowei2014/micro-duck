@@ -45,24 +45,6 @@ jobs:
             "https://modelscope.cn/models/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/master/qwen2.5-0.5b-instruct-q4_k_m.gguf"
           ls -lh assets/models/qwen2.5-0.5b-instruct-q4_k_m.gguf
 
-      # 67MB 的 sherpa-onnx 中文 TTS 模型不入库，构建时下载并随 App 打包
-      # （手机端合成语音 → PCM 流经 BLE 给 duck 播放，替代 duck 端 Piper）
-      - name: Download TTS model (sherpa-onnx vits-piper-zh_CN-xiao_ya-medium)
-        run: |
-          set -euo pipefail
-          mkdir -p assets/tts
-          curl -fL --retry 3 --retry-delay 2 -o /tmp/tts-model.tar.bz2 \
-            "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-zh_CN-xiao_ya-medium.tar.bz2"
-          curl -fL --retry 3 --retry-delay 2 -o /tmp/espeak-ng-data.tar.bz2 \
-            "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/espeak-ng-data.tar.bz2"
-          tar xjf /tmp/tts-model.tar.bz2 -C assets/tts/
-          tar xjf /tmp/espeak-ng-data.tar.bz2 -C assets/tts/
-          # 文件清单：App 首次启动按 MANIFEST 把资产从 bundle 复制到文档目录
-          (cd assets/tts && find . -type f ! -name MANIFEST ! -name .gitkeep \
-            | sed 's|^\./||' | sort > MANIFEST)
-          ls -lh assets/tts/
-          wc -l assets/tts/MANIFEST
-
       # 40MB 的 sherpa-onnx 声纹识别模型不入库，构建时下载并随 App 打包
       # （手机端识别说话人 → 对话按人按 session 保存）
       - name: Download speaker model (sherpa-onnx 3dspeaker zh)
@@ -119,22 +101,20 @@ jobs:
       - name: Build iOS without code signing
         run: flutter build ios --${{ inputs.build_mode || 'release' }} --no-codesign
 
-      # 防回归：Flutter 资产不递归子目录，TTS 模型必须逐级声明才进包。
-      # 曾因漏声明导致模型没打包 → App 端 TTS 合成失败回退 duck Piper（延迟 15s）。
+      # 防回归：TTS（duck_voice，入库资产）与声纹模型必须真的被打进 .app。
+      # 曾因 Flutter 资产不递归子目录导致 TTS 模型没打包 → 合成失败回退
+      # duck Piper（延迟 15s），故在此硬性断言关键文件存在。
       - name: Verify bundled TTS/speaker assets
         run: |
           set -euo pipefail
           FA="build/ios/iphoneos/Runner.app/Frameworks/App.framework/flutter_assets/assets"
           echo "tts files: $(find "$FA/tts" -type f | wc -l)"
           echo "spk files: $(find "$FA/spk" -type f | wc -l)"
-          test -f "$FA/tts/vits-piper-zh_CN-xiao_ya-medium/zh_CN-xiao_ya-medium.onnx"
-          test -f "$FA/tts/vits-piper-zh_CN-xiao_ya-medium/lexicon.txt"
-          test -f "$FA/tts/espeak-ng-data/phondata"
-          test -f "$FA/tts/espeak-ng-data/en_dict"
-          test -f "$FA/tts/espeak-ng-data/lang/art/eo"
-          test -f "$FA/tts/espeak-ng-data/voices/!v/Alex"
+          test -f "$FA/tts/MANIFEST"
+          test -f "$FA/tts/duck_voice/duck_voice.onnx"
+          test -f "$FA/tts/duck_voice/tokens.txt"
+          test -f "$FA/tts/duck_voice/lexicon.txt"
           test -f "$FA/spk/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"
-          test "$(find "$FA/tts" -type f | wc -l)" -ge 300
           echo "bundled assets OK"
 
       # 手动把 .app 包装成标准 IPA 结构：Payload/<App>.app

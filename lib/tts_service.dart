@@ -5,14 +5,18 @@ import 'package:flutter/services.dart' show rootBundle;
 import 'package:path_provider/path_provider.dart';
 import 'package:sherpa_onnx/sherpa_onnx.dart' as sherpa;
 
-/// 手机端离线语音合成（sherpa-onnx VITS Piper zh_CN-xiao_ya-medium）。
+/// 手机端离线语音合成（sherpa-onnx VITS，duck 定制音色 duck_voice）。
 ///
-/// 模型（~67MB）由 CI 下载进 `assets/tts/`（含 MANIFEST 文件清单），
-/// 首次启动解包到文档目录后加载。合成结果重采样为 16 kHz S16_LE 单声道
-/// PCM，经 BLE NUS 以 0xA5 帧流式发给 duck 直接播放（不再走 duck 端 Piper）。
+/// 模型（~61MB：duck_voice.onnx + tokens.txt + lexicon.txt）在 `assets/tts/`
+/// 随 App 打包（MANIFEST 文件清单），首次启动解包到文档目录后加载。音色与
+/// duck 端 Piper 原声一致。合成结果重采样为 16 kHz S16_LE 单声道 PCM，
+/// 经 BLE NUS 以 0xA5 帧（ADPCM 压缩）发给 duck 直接播放。
 class DuckTts {
   static const String _assetPrefix = 'assets/tts/';
-  static const String _modelSubdir = 'vits-piper-zh_CN-xiao_ya-medium';
+  static const String _modelSubdir = 'duck_voice';
+
+  /// 解包完成标记的版本号：模型资产变化时递增，强制作废旧的解包缓存。
+  static const String _materializeVersion = 'duck_voice-v1';
 
   /// 蓝牙流式传输采样率：16 kHz 单声道 = 32 KB/s，BLE 可稳定承载，
   /// duck 端 PersistentSpeaker 会重采样回 22050 Hz 播放。
@@ -24,7 +28,7 @@ class DuckTts {
   bool get ready => _tts != null;
   String? get lastError => _lastError;
 
-  /// 模型原生输出采样率（xiao_ya 为 22050）。
+  /// 模型原生输出采样率（duck_voice 为 22050）。
   int get nativeSampleRate => _tts?.sampleRate ?? 22050;
 
   /// 加载 TTS 引擎（幂等）。失败时记录 [_lastError]，可重试。
@@ -38,20 +42,13 @@ class DuckTts {
       final tts = sherpa.OfflineTts(sherpa.OfflineTtsConfig(
         model: sherpa.OfflineTtsModelConfig(
           vits: sherpa.OfflineTtsVitsModelConfig(
-            model: '$dir/$_modelSubdir/zh_CN-xiao_ya-medium.onnx',
+            model: '$dir/$_modelSubdir/duck_voice.onnx',
             lexicon: '$dir/$_modelSubdir/lexicon.txt',
             tokens: '$dir/$_modelSubdir/tokens.txt',
-            dataDir: '$dir/espeak-ng-data',
           ),
           numThreads: 2,
           provider: 'cpu',
         ),
-        // 中文数字/日期/电话号码读法规则（模型包自带）。
-        ruleFsts: [
-          '$dir/$_modelSubdir/date.fst',
-          '$dir/$_modelSubdir/number.fst',
-          '$dir/$_modelSubdir/phone.fst',
-        ].join(','),
       ));
       _tts = tts;
       _lastError = null;
@@ -61,10 +58,14 @@ class DuckTts {
     }
   }
 
-  /// 按 assets/tts/MANIFEST 把模型资产复制到文档目录（一次性，带完成标记）。
+  /// 按 assets/tts/MANIFEST 把模型资产复制到文档目录（带版本化完成标记；
+  /// 旧版 App 留下的 .ready 内容不同 → 重新解包，避免残留旧模型）。
   Future<void> _materialize(String dir) async {
     final marker = File('$dir/.ready');
-    if (await marker.exists()) return;
+    if (await marker.exists() &&
+        (await marker.readAsString()).trim() == _materializeVersion) {
+      return;
+    }
     final manifest =
         (await rootBundle.loadString('${_assetPrefix}MANIFEST')).trim();
     await Directory(dir).create(recursive: true);
@@ -79,7 +80,7 @@ class DuckTts {
         flush: true,
       );
     }
-    await marker.writeAsString('ok');
+    await marker.writeAsString(_materializeVersion);
   }
 
   /// 合成一段文本，返回 16 kHz S16_LE 单声道 PCM；引擎未就绪返回 null。

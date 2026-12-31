@@ -22,14 +22,12 @@ void main() {
   test('speaker identification smoke (TTS synth -> register -> identify)',
       () async {
     final env = Platform.environment;
-    final ttsDir =
-        env['TTS_DIR'] ?? 'assets/tts/vits-piper-zh_CN-xiao_ya-medium';
-    final espeakDir = env['ESPEAK_DIR'] ?? 'assets/tts/espeak-ng-data';
+    final ttsDir = env['TTS_DIR'] ?? 'assets/tts/duck_voice';
     final spkDir = env['SPK_DIR'] ?? 'assets/spk';
     final spkModel =
         '$spkDir/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx';
 
-    if (!File('$ttsDir/zh_CN-xiao_ya-medium.onnx').existsSync() ||
+    if (!File('$ttsDir/duck_voice.onnx').existsSync() ||
         !File(spkModel).existsSync()) {
       print('SKIP: 未找到模型（TTS_DIR/SPK_DIR），本地可用环境变量指定');
       return;
@@ -47,23 +45,17 @@ void main() {
     final tmp = Directory.systemTemp.createTempSync('spk_smoke');
     addTearDown(() => tmp.deleteSync(recursive: true));
 
-    // 1) TTS 合成两句 → WAV
+    // 1) TTS 合成两句 → WAV（duck_voice 定制音色 + 字级 lexicon）
     final tts = sherpa.OfflineTts(sherpa.OfflineTtsConfig(
       model: sherpa.OfflineTtsModelConfig(
         vits: sherpa.OfflineTtsVitsModelConfig(
-          model: '$ttsDir/zh_CN-xiao_ya-medium.onnx',
+          model: '$ttsDir/duck_voice.onnx',
           lexicon: '$ttsDir/lexicon.txt',
           tokens: '$ttsDir/tokens.txt',
-          dataDir: espeakDir,
         ),
         numThreads: 2,
         provider: 'cpu',
       ),
-      ruleFsts: [
-        '$ttsDir/date.fst',
-        '$ttsDir/number.fst',
-        '$ttsDir/phone.fst',
-      ].join(','),
     ));
     final wav1 = _writeWav('${tmp.path}/a.wav',
         tts.generate(text: '你好，我是小鸭，今天天气不错。'));
