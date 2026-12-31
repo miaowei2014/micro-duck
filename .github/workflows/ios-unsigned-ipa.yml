@@ -119,6 +119,22 @@ jobs:
       - name: Build iOS without code signing
         run: flutter build ios --${{ inputs.build_mode || 'release' }} --no-codesign
 
+      # 防回归：Flutter 资产不递归子目录，TTS 模型必须逐级声明才进包。
+      # 曾因漏声明导致模型没打包 → App 端 TTS 合成失败回退 duck Piper（延迟 15s）。
+      - name: Verify bundled TTS/speaker assets
+        run: |
+          set -euo pipefail
+          FA="build/ios/iphoneos/Runner.app/Frameworks/App.framework/flutter_assets/assets"
+          echo "tts files: $(find "$FA/tts" -type f | wc -l)"
+          echo "spk files: $(find "$FA/spk" -type f | wc -l)"
+          test -f "$FA/tts/vits-piper-zh_CN-xiao_ya-medium/zh_CN-xiao_ya-medium.onnx"
+          test -f "$FA/tts/vits-piper-zh_CN-xiao_ya-medium/lexicon.txt"
+          test -f "$FA/tts/espeak-ng-data/phondata"
+          test -f "$FA/tts/espeak-ng-data/lang/art/szl_dict"
+          test -f "$FA/spk/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"
+          test "$(find "$FA/tts" -type f | wc -l)" -ge 300
+          echo "bundled assets OK"
+
       # 手动把 .app 包装成标准 IPA 结构：Payload/<App>.app
       - name: Package unsigned IPA
         run: |

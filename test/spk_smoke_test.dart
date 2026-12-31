@@ -74,11 +74,13 @@ void main() {
     // 静音 WAV
     final silence = _writeRawWav('${tmp.path}/sil.wav', Float32List(16000), 16000);
 
-    // 2) 声纹引擎（与 App 相同逻辑，注入目录）
-    final registry = File('$spkDir/speakers.json');
-    if (registry.existsSync()) registry.deleteSync();
+    // 2) 声纹引擎（与 App 相同逻辑；模型拷到临时目录，registry 不污染 assets/）
+    final workDir = Directory('${tmp.path}/spk')..createSync();
+    File(spkModel).copySync(
+        '${workDir.path}/${spkModel.split('/').last}');
+    final registry = File('${workDir.path}/speakers.json');
     final spk = SpeakerService();
-    await spk.initFromDir(spkDir);
+    await spk.initFromDir(workDir.path);
     expect(spk.ready, isTrue,
         reason: '声纹引擎加载失败: ${spk.lastError ?? '-'}');
 
