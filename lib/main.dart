@@ -261,20 +261,29 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
       if (mounted) setState(() => _speechStatus = '语音：未识别到内容');
       return;
     }
-    if (_appMode == _AppMode.video) {
+    if (_appMode == _AppMode.video || _mode == _InputMode.voice) {
+      // 聊天模式（或视频页）：语音停顿（final = 输入空闲）→ 自动发送。
+      if (_isSending) {
+        _appendInput(text);
+        if (mounted) {
+          setState(() => _speechStatus = '上一条还在处理，识别内容已填入输入框');
+        }
+        return;
+      }
       if (mounted) {
         setState(() {
-          _speechStatus = '语音：已识别 $text';
-          _videoStatus = '已识别：$text';
+          _speechStatus = '聊天模式：已识别 $text，自动发送';
+          if (_appMode == _AppMode.video) _videoStatus = '已识别：$text';
         });
       }
       await _sendTextValue(text);
     } else {
+      // 问答模式：与文本输入一致，识别内容填入输入框，手动点「发送」。
       _appendInput(text);
       if (mounted) {
         setState(() => _speechStatus = _lastSpeaker == null
-            ? '语音：已识别，点「发送」'
-            : '语音：已识别（$_lastSpeaker），点「发送」');
+            ? '问答模式：已识别，点「发送」'
+            : '问答模式：已识别（$_lastSpeaker），点「发送」');
       }
     }
   }
@@ -375,7 +384,7 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
       return;
     }
     if (!_speechReady) {
-      _addLine('语音识别不可用，请切换到文本输入');
+      _addLine('语音识别不可用，请切换到问答模式');
       if (_appMode == _AppMode.video) {
         setState(() => _videoStatus = '语音识别不可用');
       }
@@ -405,7 +414,7 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
     setState(() {
       _mode = next;
       _isListening = false;
-      _speechStatus = next == _InputMode.voice ? '语音：中文就绪（zh_CN）' : '文本输入模式';
+      _speechStatus = next == _InputMode.voice ? '聊天模式：中文就绪（zh_CN）' : '问答模式';
     });
     if (next == _InputMode.text) {
       _focusNode.requestFocus();
@@ -773,7 +782,7 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
             padding: const EdgeInsets.all(10),
             child: _sentLines.isEmpty
                 ? const Center(
-                    child: Text('暂无记录，输入文字或语音后点「发送」'),
+                    child: Text('暂无记录，开始聊天或问答吧'),
                   )
                 : ListView.builder(
                     itemCount: _sentLines.length,
@@ -800,19 +809,21 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
           focusNode: _focusNode,
           decoration: InputDecoration(
             labelText: _mode == _InputMode.voice
-                ? '点下方「语音输入」说话，或在此编辑文字'
-                : '输入文字',
+                ? '聊天模式：点下方「聊天模式」说话，停顿后自动发送'
+                : '问答模式：输入文字后点「发送」',
             border: const OutlineInputBorder(),
           ),
           minLines: 1,
           maxLines: 3,
-          onSubmitted: (_) => _sendText(),
+          onSubmitted: (_) {
+            if (_mode == _InputMode.text) _sendText();
+          },
         ),
         const SizedBox(height: 12),
         Row(
           children: [
             ChoiceChip(
-              label: Text(_isListening ? '停止聆听' : '语音输入'),
+              label: Text(_isListening ? '停止聆听' : '聊天模式'),
               avatar: Icon(
                 _isListening ? Icons.stop : Icons.mic,
                 size: 18,
@@ -829,7 +840,7 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
             ),
             const SizedBox(width: 8),
             ChoiceChip(
-              label: const Text('文本输入'),
+              label: const Text('问答模式'),
               avatar: const Icon(Icons.keyboard, size: 18),
               selected: _mode == _InputMode.text,
               onSelected: (selected) {
@@ -838,7 +849,9 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
             ),
             const Spacer(),
             ElevatedButton.icon(
-              onPressed: _isSending ? null : _sendText,
+              // 聊天模式自动发送，发送按钮禁用（灰掉）；问答模式手动发送。
+              onPressed:
+                  (_isSending || _mode == _InputMode.voice) ? null : _sendText,
               icon: _isSending
                   ? const SizedBox(
                       width: 16,
