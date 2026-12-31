@@ -212,4 +212,50 @@ class BleSpeakerServiceImpl implements BleSpeakerService {
       return false;
     }
   }
+
+  @override
+  Future<bool> sendAudioPcm(Uint8List pcmS16le, int sampleRate) async {
+    if (!isConnected) await connect();
+    final rx = _rx;
+    if (rx == null) return false;
+    if (pcmS16le.isEmpty || sampleRate <= 0) return false;
+    try {
+      // START 帧：0xA5 01 [rate u32 LE] [channels u8]（duck 端清队列开新会话）
+      final start = Uint8List(7);
+      start[0] = 0xA5;
+      start[1] = 0x01;
+      start[2] = sampleRate & 0xFF;
+      start[3] = (sampleRate >> 8) & 0xFF;
+      start[4] = (sampleRate >> 16) & 0xFF;
+      start[5] = (sampleRate >> 24) & 0xFF;
+      start[6] = 1; // mono
+      await rx.write(start, withoutResponse: true);
+
+      // DATA 帧：0xA5 02 + ≤178 字节（偶数字节，保证采样对齐；
+      // 180 字节整帧 ≤ iOS 协商的 ATT MTU 185-3）。
+      const payloadSize = 178;
+      for (var i = 0; i < pcmS16le.length; i += payloadSize) {
+        final end = (i + payloadSize < pcmS16le.length)
+            ? i + payloadSize
+            : pcmS16le.length;
+        final frame = Uint8List(2 + (end - i));
+        frame[0] = 0xA5;
+        frame[1] = 0x02;
+        frame.setRange(2, frame.length, pcmS16le, i);
+        await rx.write(frame, withoutResponse: true);
+        // 限速约 90 KB/s：给 iOS CoreBluetooth 写缓冲留余量并让出事件循环，
+        // 实际吞吐以 BLE 链路为准（16 kHz 单声道仅需 32 KB/s）。
+        await Future<void>.delayed(const Duration(milliseconds: 1));
+      }
+
+      // END 帧：0xA5 03
+      await rx.write(Uint8List.fromList(const [0xA5, 0x03]),
+          withoutResponse: true);
+      return true;
+    } catch (e) {
+      _hasError = true;
+      _status = '蓝牙异常：语音流发送失败 $e';
+      return false;
+    }
+  }
 }

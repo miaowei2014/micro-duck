@@ -41,4 +41,7 @@ class BleSpeakerServiceImpl implements BleSpeakerService {
 
   @override
   Future<bool> sendText(String text) async => false;
+
+  @override
+  Future<bool> sendAudioPcm(Uint8List pcmS16le, int sampleRate) async => false;
 }

@@ -9,6 +9,7 @@ import 'ble_service_api.dart';
 import 'model_service.dart';
 import 'model_service_api.dart';
 import 'studio_service.dart';
+import 'tts_service.dart';
 
 enum _InputMode { voice, text }
 enum _AppMode { text, video }
@@ -45,6 +46,7 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
   final SpeechToText _speech = SpeechToText();
   final ModelService _model = createModelService();
   final BleSpeakerService _ble = createBleSpeakerService();
+  final DuckTts _tts = DuckTts();
   final StudioService _studio = createStudioService();
   final TextEditingController _controller = TextEditingController();
   final FocusNode _focusNode = FocusNode();
@@ -74,6 +76,7 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
     super.initState();
     _initSpeech();
     _prepareModel();
+    _warmupTts();
     _ble.connect().then((_) {
       if (mounted) setState(() {});
     });
@@ -90,6 +93,15 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
       debugPrint('[duck-ctl] model prepare error: $e');
     }
     if (mounted) setState(() {});
+  }
+
+  /// 预热手机端 TTS（首次需解包 ~67MB 模型资产，提前做避免首句卡顿）。
+  Future<void> _warmupTts() async {
+    try {
+      await _tts.init();
+    } catch (e) {
+      debugPrint('[duck-ctl] tts init error: $e');
+    }
   }
 
   Future<void> _openBleScanDialog() async {
@@ -270,8 +282,13 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
       final answer = reply.trim().isEmpty ? '（模型返回为空）' : reply.trim();
       _addLine('Qwen2.5：$answer');
 
-      final bleOk = await _ble.sendText(answer);
-      _addLine(bleOk ? '蓝牙已发送 → duck 扬声器' : '蓝牙未发送：${_ble.status}');
+      if (mounted && _appMode == _AppMode.video) {
+        setState(() => _videoStatus = '语音合成中…');
+      }
+      final bleOk = await _speak(answer);
+      _addLine(bleOk
+          ? '语音已合成 → 蓝牙流发送 → duck 扬声器'
+          : '蓝牙未发送：${_ble.status}');
       if (mounted && _appMode == _AppMode.video) {
         setState(() => _videoStatus = bleOk ? '已通过 duck 扬声器播报' : '蓝牙未发送：${_ble.status}');
       }
@@ -294,6 +311,22 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
     }
     _controller.clear();
     await _sendTextValue(text);
+  }
+
+  /// 手机端 TTS 合成 → 0xA5 PCM 流经蓝牙发给 duck 播放。
+  /// TTS 不可用时回退到文本通路（duck 端 Piper 合成，慢但可用）。
+  Future<bool> _speak(String answer) async {
+    try {
+      await _tts.init();
+      final pcm = _tts.synthesize(answer);
+      if (pcm != null && pcm.isNotEmpty) {
+        return await _ble.sendAudioPcm(pcm, DuckTts.targetRate);
+      }
+      debugPrint('[duck-ctl] tts unavailable: ${_tts.lastError}');
+    } catch (e) {
+      debugPrint('[duck-ctl] tts failed, fallback to text: $e');
+    }
+    return _ble.sendText(answer);
   }
 
   void _switchAppMode(_AppMode next) {

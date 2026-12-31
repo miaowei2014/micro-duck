@@ -15,6 +15,11 @@ class BleDeviceInfo {
 abstract class BleSpeakerService {
   Future<void> connect();
   Future<bool> sendText(String text);
+
+  /// 把手机端 TTS 合成的 PCM（S16_LE 单声道、[sampleRate] Hz）以 0xA5 二进制帧
+  /// 经 NUS RX 流式发给 duck 播放（帧协议见 ble_tts_server.py）。
+  Future<bool> sendAudioPcm(Uint8List pcmS16le, int sampleRate);
+
   String get status;
   bool get isConnected;
   bool get hasError;
