@@ -130,7 +130,9 @@ jobs:
           test -f "$FA/tts/vits-piper-zh_CN-xiao_ya-medium/zh_CN-xiao_ya-medium.onnx"
           test -f "$FA/tts/vits-piper-zh_CN-xiao_ya-medium/lexicon.txt"
           test -f "$FA/tts/espeak-ng-data/phondata"
-          test -f "$FA/tts/espeak-ng-data/lang/art/szl_dict"
+          test -f "$FA/tts/espeak-ng-data/en_dict"
+          test -f "$FA/tts/espeak-ng-data/lang/art/eo"
+          test -f "$FA/tts/espeak-ng-data/voices/!v/Alex"
           test -f "$FA/spk/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"
           test "$(find "$FA/tts" -type f | wc -l)" -ge 300
           echo "bundled assets OK"
