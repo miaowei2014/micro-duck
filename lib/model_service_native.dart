@@ -57,4 +57,22 @@ class ModelServiceImpl implements ModelService {
     }
     return await chat.ask(prompt).completed();
   }
+
+  @override
+  Future<String> askAndReset(String prompt) async {
+    final chat = _chat;
+    if (chat == null) {
+      await prepare();
+      return askAndReset(prompt);
+    }
+    try {
+      return await chat.ask(prompt).completed();
+    } finally {
+      // 一次性任务结束后清空历史：既避免摘要 prompt 污染主对话，
+      // 也让下一个会话从干净上下文开始。
+      try {
+        await chat.resetHistory();
+      } catch (_) {}
+    }
+  }
 }

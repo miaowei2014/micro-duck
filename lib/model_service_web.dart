@@ -18,8 +18,7 @@ class ModelServiceImpl implements ModelService {
 
   @override
   Future<String> ask(String prompt) async {
-    try {
-      final response = await http
+    try {      final response = await http
           .post(
             Uri.parse(_endpoint),
             headers: {'Content-Type': 'application/json'},
@@ -49,4 +48,7 @@ class ModelServiceImpl implements ModelService {
       throw Exception('无法访问本机 Qwen2.5 服务，请先启动 llama-server：$e');
     }
   }
+
+  @override
+  Future<String> askAndReset(String prompt) => ask(prompt);
 }

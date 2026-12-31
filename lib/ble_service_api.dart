@@ -23,8 +23,14 @@ abstract class BleSpeakerService {
   String get status;
   bool get isConnected;
   bool get hasError;
-  /// 经 BLE NUS TX 传来的 duck 摄像头 JPEG 帧（每帧以 FFD8...FFD9 界定）
+  /// 经 BLE NUS TX 传来的 duck 摄像头 JPEG 帧（每帧以 FFD8...FFD9 界定）。
+  /// 需先 [setCameraStreaming] 开启通知才会产生数据。
   Stream<Uint8List>? get cameraFrames;
+
+  /// 开启/关闭 BLE 视频流（NUS TX 通知）。开启后 duck-camera 会持续供帧；
+  /// 离开视频模式务必关闭，否则 duck-camera 长期占用 /dev/video0，
+  /// Studio WebRTC 摄像头会报设备忙。未连接时开启会先尝试连接。
+  Future<bool> setCameraStreaming(bool enable);
 
   /// 当前选中的目标蓝牙设备。
   BleDeviceInfo? get targetDevice;

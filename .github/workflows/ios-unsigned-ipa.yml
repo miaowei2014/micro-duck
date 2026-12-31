@@ -63,6 +63,20 @@ jobs:
           ls -lh assets/tts/
           wc -l assets/tts/MANIFEST
 
+      # 40MB 的 sherpa-onnx 声纹识别模型不入库，构建时下载并随 App 打包
+      # （手机端识别说话人 → 对话按人按 session 保存）
+      - name: Download speaker model (sherpa-onnx 3dspeaker zh)
+        run: |
+          set -euo pipefail
+          mkdir -p assets/spk
+          curl -fL --retry 3 --retry-delay 2 \
+            -o assets/spk/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"
+          (cd assets/spk && find . -type f ! -name MANIFEST ! -name .gitkeep \
+            | sed 's|^\./||' | sort > MANIFEST)
+          ls -lh assets/spk/
+          cat assets/spk/MANIFEST
+
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:

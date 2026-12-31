@@ -44,4 +44,7 @@ class BleSpeakerServiceImpl implements BleSpeakerService {
 
   @override
   Future<bool> sendAudioPcm(Uint8List pcmS16le, int sampleRate) async => false;
+
+  @override
+  Future<bool> setCameraStreaming(bool enable) async => false;
 }

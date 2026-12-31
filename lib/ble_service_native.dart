@@ -9,16 +9,22 @@ import 'ble_service_api.dart';
 /// 蓝牙连接与 NUS 文本发送：
 /// - 支持扫描当前可见 BLE 设备、选择目标设备、快速连接目标设备
 /// - 文字经 NUS RX 发给 duck 扬声器
-///
-/// 不自动开启 NUS TX 通知（BLE 视频流）：duck-camera.service 会因此长期占用
-/// /dev/video0，导致 Studio `/#/camera` 的 mediad WebRTC 采集报设备忙。
+/// - [setCameraStreaming] 开启 NUS TX 通知接收摄像头 JPEG 帧（BLE 视频），
+///   只在视频模式期间开启（duck-camera 供帧时会占用 /dev/video0）。
 class BleSpeakerServiceImpl implements BleSpeakerService {
   static const String nusService = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
   static const String nusRx = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
+  static const String nusTx = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
   static const String duckName = 'duck-db21';
+
+  /// JPEG 帧缓冲上限：单帧 240x180 q45 约 4-8 KB，留足余量防异常增长。
+  static const int _maxFrameBuf = 512 * 1024;
 
   BluetoothDevice? _device;
   BluetoothCharacteristic? _rx;
+  BluetoothCharacteristic? _tx;
+  StreamSubscription<List<int>>? _txSub;
+  final List<int> _frameBuf = <int>[];
   final StreamController<Uint8List> _frames = StreamController<Uint8List>.broadcast();
 
   String _status = '蓝牙检测中…';
@@ -256,6 +262,105 @@ class BleSpeakerServiceImpl implements BleSpeakerService {
       _hasError = true;
       _status = '蓝牙异常：语音流发送失败 $e';
       return false;
+    }
+  }
+
+  @override
+  Future<bool> setCameraStreaming(bool enable) async {
+    if (!enable) {
+      await _stopCameraStreaming();
+      return true;
+    }
+    if (!isConnected) await connect();
+    final device = _device;
+    if (device == null) return false;
+    try {
+      // 发现 NUS TX 特征（与 RX 同服务）。
+      BluetoothCharacteristic? tx;
+      final services = await device.discoverServices();
+      for (final s in services) {
+        if (s.uuid.toString().toLowerCase() != nusService) continue;
+        for (final c in s.characteristics) {
+          if (c.uuid.toString().toLowerCase() == nusTx) {
+            tx = c;
+            break;
+          }
+        }
+        if (tx != null) break;
+      }
+      if (tx == null) {
+        _hasError = true;
+        _status = '蓝牙异常：未找到视频服务（NUS TX 特征）';
+        return false;
+      }
+      await _stopCameraStreaming();
+      _tx = tx;
+      _frameBuf.clear();
+      await tx.setNotifyValue(true);
+      _txSub = tx.onValueReceived.listen(
+        _onTxChunk,
+        onError: (Object e) {
+          debugPrint('[duck-ctl] camera notify error: $e');
+        },
+      );
+      return true;
+    } catch (e) {
+      _hasError = true;
+      _status = '蓝牙异常：开启视频流失败 $e';
+      await _stopCameraStreaming();
+      return false;
+    }
+  }
+
+  Future<void> _stopCameraStreaming() async {
+    await _txSub?.cancel();
+    _txSub = null;
+    final tx = _tx;
+    _tx = null;
+    _frameBuf.clear();
+    if (tx != null) {
+      try {
+        await tx.setNotifyValue(false);
+      } catch (_) {
+        // 断连时关闭通知失败可忽略
+      }
+    }
+  }
+
+  /// NUS TX notify 分块（duck 端 170B/块）→ 按 FFD8...FFD9 重组完整 JPEG。
+  /// JPEG 熵编码中 0xFF 必须 stuffing（FF00），故 FFD8/FFD9 不会误匹配。
+  void _onTxChunk(List<int> data) {
+    final buf = _frameBuf;
+    buf.addAll(data);
+    if (buf.length > _maxFrameBuf) {
+      // 无完整帧（起始丢失或链路错乱）：丢弃重来。
+      buf.clear();
+      return;
+    }
+    while (true) {
+      var start = -1;
+      for (var i = 0; i + 1 < buf.length; i++) {
+        if (buf[i] == 0xFF && buf[i + 1] == 0xD8) {
+          start = i;
+          break;
+        }
+      }
+      if (start < 0) {
+        buf.clear(); // 没有帧起始，残留字节无用
+        return;
+      }
+      if (start > 0) buf.removeRange(0, start);
+      var end = -1;
+      for (var i = 2; i + 1 < buf.length; i++) {
+        if (buf[i] == 0xFF && buf[i + 1] == 0xD9) {
+          end = i + 2;
+          break;
+        }
+      }
+      if (end < 0) return; // 帧未收齐，等下一个 notify
+      final frame = Uint8List.fromList(buf.sublist(0, end));
+      buf.removeRange(0, end);
+      if (_frames.hasListener) _frames.add(frame);
     }
   }
 }

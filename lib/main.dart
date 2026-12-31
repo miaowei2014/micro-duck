@@ -1,15 +1,20 @@
 import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
-import 'package:speech_to_text/speech_to_text.dart';
-import 'package:webview_flutter/webview_flutter.dart';
+import 'package:stt_record/stt_record.dart';
 
+import 'app_prefs.dart';
 import 'ble_service.dart';
 import 'ble_service_api.dart';
+import 'camera_view.dart';
 import 'model_service.dart';
 import 'model_service_api.dart';
+import 'session_list_page.dart';
+import 'session_store.dart';
+import 'speaker_service.dart';
 import 'studio_service.dart';
 import 'tts_service.dart';
+import 'volume_api.dart';
 
 enum _InputMode { voice, text }
 enum _AppMode { text, video }
@@ -43,7 +48,9 @@ class VoiceInputPage extends StatefulWidget {
 }
 
 class _VoiceInputPageState extends State<VoiceInputPage> {
-  final SpeechToText _speech = SpeechToText();
+  final SttRecord _stt = SttRecord();
+  final SpeakerService _spk = SpeakerService();
+  final SessionStore _sessions = SessionStore();
   final ModelService _model = createModelService();
   final BleSpeakerService _ble = createBleSpeakerService();
   final DuckTts _tts = DuckTts();
@@ -53,6 +60,7 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
   final List<String> _sentLines = <String>[];
 
   StreamSubscription<String>? _studioSub;
+  StreamSubscription<SttRecordTranscript>? _sttSub;
   bool _speechReady = false;
   bool _isListening = false;
   bool _isSending = false;
@@ -62,14 +70,23 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
   BleDeviceInfo? _selectedDevice;
   bool _bleBusy = false;
 
+  /// 本轮聆听的中间结果（手动停止且无 final 时兜底）。
+  String _lastPartial = '';
+
+  /// 最近一次声纹识别出的说话人（用于会话消息归属）。
+  String? _lastSpeaker;
+
+  /// LLM 调用串行链：普通对话与会话摘要共用一个模型，避免并发请求。
+  Future<void> _modelChain = Future<void>.value();
+
   bool get _canQuickConnect => !_bleBusy && (_selectedDevice != null || !_ble.isConnected);
 
-  // 视频模式状态
-  WebViewController? _webController;
-  bool _webLoading = false;
-  String? _webError;
+  // 视频模式状态（画面经 BLE NUS TX 接收，见 camera_view.dart）
   String _videoStatus = '';
   String? _pressedDir;
+
+  /// 视频显示模式：false 白天（原图）/ true 晚上（提亮滤镜）。
+  bool _videoNight = false;
 
   @override
   void initState() {
@@ -77,6 +94,13 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
     _initSpeech();
     _prepareModel();
     _warmupTts();
+    unawaited(_sessions.load());
+    unawaited(_warmupSpeaker());
+    unawaited(AppPrefs.instance.load().then((_) {
+      if (mounted) {
+        setState(() => _videoNight = AppPrefs.instance.videoMode == 'night');
+      }
+    }));
     _ble.connect().then((_) {
       if (mounted) setState(() {});
     });
@@ -104,6 +128,18 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
     }
   }
 
+  /// 预热声纹引擎（首次需解包 ~40MB 模型资产）。
+  Future<void> _warmupSpeaker() async {
+    try {
+      await _spk.init();
+      debugPrint('[duck-ctl] speaker engine ready=${_spk.ready} '
+          'err=${_spk.lastError ?? '-'}');
+    } catch (e) {
+      debugPrint('[duck-ctl] speaker init error: $e');
+    }
+    if (mounted) setState(() {});
+  }
+
   Future<void> _openBleScanDialog() async {
     final selected = await showDialog<BleDeviceInfo>(
       context: context,
@@ -114,6 +150,17 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
     if (mounted) {
       setState(() => _selectedDevice = selected);
     }
+  }
+
+  Future<void> _openSettingsDialog() async {
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => _SettingsDialog(
+        onVideoModeChanged: (mode) {
+          if (mounted) setState(() => _videoNight = mode == 'night');
+        },
+      ),
+    );
   }
 
   Future<void> _quickConnectBle() async {
@@ -133,38 +180,170 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
 
   Future<void> _initSpeech() async {
     try {
-      final ok = await _speech.initialize(
-        onStatus: (status) {
-          if (!mounted) return;
-          setState(() {
-            if (status == 'done' || status == 'notListening') {
-              _isListening = false;
-            }
-            _speechStatus = '语音：$status';
-          });
-        },
-        onError: (error) {
-          debugPrint('[duck-ctl] speech error: ${error.errorMsg}');
-          if (!mounted) return;
-          setState(() {
-            _isListening = false;
-            _speechStatus = '语音错误：${error.errorMsg}';
-          });
-        },
-        debugLogging: false,
+      _sttSub = _stt.transcripts.listen(
+        _onSttTranscript,
+        onError: (Object e) => debugPrint('[duck-ctl] stt stream error: $e'),
       );
+      final ok = await _stt.requestPermission();
       if (!mounted) return;
       setState(() {
         _speechReady = ok;
-        _speechStatus = ok ? '语音：中文就绪（zh_CN）' : '语音：不可用（需 HTTPS/localhost 与麦克风权限）';
+        _speechStatus = ok
+            ? '语音：中文就绪（zh_CN，含声纹识别）'
+            : '语音：未获得麦克风/识别权限';
       });
     } catch (e) {
-      debugPrint('[duck-ctl] speech init error: $e');
+      debugPrint('[duck-ctl] stt init error: $e');
       if (!mounted) return;
       setState(() {
         _speechReady = false;
         _speechStatus = '语音：初始化失败';
       });
+    }
+  }
+
+  /// stt_record 实时转写回调：final 结果 → 停止并识别声纹。
+  void _onSttTranscript(SttRecordTranscript t) {
+    if (!_isListening || !mounted) return;
+    final words = t.text.trim();
+    if (words.isEmpty) return;
+    if (t.isFinal) {
+      unawaited(_finishListening(finalText: words));
+    } else {
+      _lastPartial = words;
+      setState(() => _speechStatus = '语音：识别中 $words');
+    }
+  }
+
+  /// 结束一次聆听：停止录音 → 声纹识别（陌生声音弹窗注册）→ 处理文本。
+  Future<void> _finishListening({String? finalText}) async {
+    if (!mounted || !_isListening) return;
+    setState(() {
+      _isListening = false;
+      _speechStatus = '语音：处理中…';
+    });
+    String? wavPath;
+    try {
+      final res = await _stt.stop();
+      wavPath = res.audioPath;
+    } catch (e) {
+      debugPrint('[duck-ctl] stt stop error: $e');
+    }
+    final text = (finalText ?? _lastPartial).trim();
+    _lastPartial = '';
+
+    // 声纹识别：找出说话人；陌生声音弹窗输入名字建档。
+    if (wavPath != null && _spk.ready && mounted) {
+      try {
+        final match = await _spk.identifyFromWav(wavPath);
+        if (match != null) {
+          if (match.name.isNotEmpty) {
+            _lastSpeaker = match.name;
+          } else if (mounted) {
+            final name = await _promptRegisterSpeaker(wavPath);
+            if (name != null) _lastSpeaker = name;
+          }
+          if (mounted) {
+            setState(() {
+              if (_lastSpeaker != null) {
+                _speechStatus = '语音：说话人 $_lastSpeaker'
+                    '${match.name.isNotEmpty ? '（${match.score.toStringAsFixed(2)}）' : ''}';
+              }
+            });
+          }
+        }
+      } catch (e) {
+        debugPrint('[duck-ctl] speaker identify error: $e');
+      }
+    }
+
+    if (text.isEmpty) {
+      if (mounted) setState(() => _speechStatus = '语音：未识别到内容');
+      return;
+    }
+    if (_appMode == _AppMode.video) {
+      if (mounted) {
+        setState(() {
+          _speechStatus = '语音：已识别 $text';
+          _videoStatus = '已识别：$text';
+        });
+      }
+      await _sendTextValue(text);
+    } else {
+      _appendInput(text);
+      if (mounted) {
+        setState(() => _speechStatus = _lastSpeaker == null
+            ? '语音：已识别，点「发送」'
+            : '语音：已识别（$_lastSpeaker），点「发送」');
+      }
+    }
+  }
+
+  /// 安静停止（模式切换等场景丢弃当前聆听内容）。
+  Future<void> _stopQuietly() async {
+    if (!_isListening) return;
+    if (mounted) {
+      setState(() {
+        _isListening = false;
+        _speechStatus = '语音：已停止';
+      });
+    }
+    _lastPartial = '';
+    try {
+      await _stt.stop();
+    } catch (e) {
+      debugPrint('[duck-ctl] stt stop error: $e');
+    }
+  }
+
+  /// 陌生声音注册对话框：输入名字建档；跳过则注册为「陌生人」（同一声音
+  /// 后续命中「陌生人」不再弹窗）。返回注册的名字，失败返回 null。
+  Future<String?> _promptRegisterSpeaker(String wavPath) async {
+    if (!mounted) return null;
+    final controller = TextEditingController();
+    final name = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('检测到新声音'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text('这是没听过的声音，请输入名字建立声纹档案：'),
+            const SizedBox(height: 10),
+            TextField(
+              controller: controller,
+              autofocus: true,
+              decoration: const InputDecoration(
+                labelText: '名字',
+                border: OutlineInputBorder(),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(''),
+            child: const Text('作为陌生人'),
+          ),
+          FilledButton(
+            onPressed: () =>
+                Navigator.of(dialogContext).pop(controller.text.trim()),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    final target = (name == null || name.isEmpty) ? '陌生人' : name;
+    try {
+      final ok = await _spk.registerFromWav(target, wavPath);
+      if (!ok) return null;
+      debugPrint('[duck-ctl] speaker registered: $target');
+      return target;
+    } catch (e) {
+      debugPrint('[duck-ctl] speaker register error: $e');
+      return null;
     }
   }
 
@@ -192,13 +371,7 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
 
   Future<void> _toggleListening() async {
     if (_isListening) {
-      await _speech.stop();
-      if (mounted) {
-        setState(() {
-          _isListening = false;
-          _speechStatus = '语音：已停止';
-        });
-      }
+      unawaited(_finishListening());
       return;
     }
     if (!_speechReady) {
@@ -211,39 +384,13 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
     try {
       setState(() {
         _isListening = true;
+        _lastPartial = '';
         _speechStatus = '语音：正在聆听中文…';
         if (_appMode == _AppMode.video) _videoStatus = '正在聆听语音…';
       });
-      await _speech.listen(
-        onResult: (result) {
-          final words = result.recognizedWords.trim();
-          if (words.isEmpty || !mounted) return;
-          if (result.finalResult) {
-            if (_appMode == _AppMode.video) {
-              setState(() {
-                _isListening = false;
-                _speechStatus = '语音：已识别 $words';
-                _videoStatus = '已识别：$words';
-              });
-              _speech.stop();
-              unawaited(_sendTextValue(words));
-            } else {
-              _appendInput(words);
-              setState(() => _speechStatus = '语音：已识别，点「发送」');
-            }
-          } else {
-            setState(() => _speechStatus = '语音：识别中 $words');
-          }
-        },
-        listenOptions: SpeechListenOptions(
-          localeId: 'zh_CN',
-          partialResults: true,
-          cancelOnError: false,
-          listenMode: ListenMode.dictation,
-        ),
-      );
+      await _stt.start(localeId: 'zh-CN', partialResults: true);
     } catch (e) {
-      debugPrint('[duck-ctl] listen error: $e');
+      debugPrint('[duck-ctl] stt start error: $e');
       if (mounted) {
         setState(() {
           _isListening = false;
@@ -254,7 +401,7 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
   }
 
   void _switchMode(_InputMode next) {
-    if (_isListening) _speech.stop();
+    if (_isListening) unawaited(_stopQuietly());
     setState(() {
       _mode = next;
       _isListening = false;
@@ -272,15 +419,34 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
       _addLine('（空输入，未发送）');
       return;
     }
-    _addLine('发送：$trimmed');
+    _addLine('发送：${_lastSpeaker != null ? '[$_lastSpeaker] ' : ''}$trimmed');
     setState(() {
       _isSending = true;
       if (_appMode == _AppMode.video) _videoStatus = 'Qwen 思考中…';
     });
+
+    // 会话落盘：空闲超时自动分会话（被关闭的旧会话稍后排队生成摘要）。
+    ChatSession? closedSession;
     try {
-      final reply = await _model.ask(trimmed);
+      closedSession = await _sessions.ensureActive();
+      await _sessions.addMessage(
+        role: 'user',
+        text: trimmed,
+        speaker: _lastSpeaker,
+      );
+    } catch (e) {
+      debugPrint('[duck-ctl] session save error: $e');
+    }
+
+    try {
+      final reply = await _withModel(() => _model.ask(trimmed));
       final answer = reply.trim().isEmpty ? '（模型返回为空）' : reply.trim();
       _addLine('Qwen2.5：$answer');
+      try {
+        await _sessions.addMessage(role: 'assistant', text: answer);
+      } catch (e) {
+        debugPrint('[duck-ctl] session save error: $e');
+      }
 
       if (mounted && _appMode == _AppMode.video) {
         setState(() => _videoStatus = '语音合成中…');
@@ -298,7 +464,46 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
         setState(() => _videoStatus = 'Qwen 回复失败');
       }
     } finally {
+      // 摘要排队在本次回复之后执行（_withModel 串行，不抢模型）。
+      if (closedSession != null && closedSession.messages.isNotEmpty) {
+        unawaited(_summarizeSession(closedSession));
+      }
       if (mounted) setState(() => _isSending = false);
+    }
+  }
+
+  /// 所有 LLM 调用走同一条串行链：对话与会话摘要不会并发请求模型。
+  Future<T> _withModel<T>(Future<T> Function() job) {
+    final run = _modelChain.then<T>((_) => job());
+    _modelChain = run.then<void>((_) {}, onError: (_, _) {});
+    return run;
+  }
+
+  String _summaryPrompt(ChatSession s) {
+    final buf = StringBuffer('请用中文总结以下对话，不超过 80 字，突出关键信息和结论：\n');
+    for (final m in s.messages) {
+      final who = m.role == 'user' ? (m.speaker ?? '用户') : 'AI 助手';
+      buf.writeln('$who：${m.text}');
+    }
+    return buf.toString();
+  }
+
+  /// 生成会话摘要并保存（幂等：已有摘要且未要求 force 时直接返回）。
+  Future<String> _summarizeSession(ChatSession s, {bool force = false}) async {
+    if (s.messages.isEmpty) return '';
+    if (s.summary != null && !force) return s.summary!;
+    try {
+      final summary =
+          await _withModel(() => _model.askAndReset(_summaryPrompt(s)));
+      final trimmed = summary.trim();
+      if (trimmed.isEmpty) return '';
+      await _sessions.setSummary(s.id, trimmed);
+      if (mounted) setState(() {});
+      debugPrint('[duck-ctl] session ${s.id} summarized: $trimmed');
+      return trimmed;
+    } catch (e) {
+      debugPrint('[duck-ctl] summarize failed: $e');
+      return '';
     }
   }
 
@@ -332,93 +537,36 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
   void _switchAppMode(_AppMode next) {
     if (_appMode == next) return;
     if (_isListening) {
-      _speech.stop();
+      unawaited(_stopQuietly());
     }
     if (next == _AppMode.video) {
       setState(() {
         _appMode = _AppMode.video;
         _isListening = false;
-        _webController = null;
-        _webLoading = true;
-        _webError = null;
-        _videoStatus = '正在连接摄像头…';
+        _videoStatus = '正在经蓝牙接收 duck 摄像头画面…';
         _speechStatus = '语音：中文就绪（zh_CN）';
       });
+      // 方向控制仍走 studio WebSocket；视频数据只走 BLE。
       unawaited(_studio.connect());
-      unawaited(_initVideoWebView());
+      unawaited(_ble.setCameraStreaming(true).then((ok) {
+        if (mounted && _appMode == _AppMode.video) {
+          setState(() {
+            _videoStatus = ok
+                ? '视频经蓝牙传输（BLE）'
+                : '${_ble.status}（蓝牙视频未开启）';
+          });
+        }
+      }));
     } else {
+      unawaited(_ble.setCameraStreaming(false));
       unawaited(_studio.disconnect());
       setState(() {
         _appMode = _AppMode.text;
         _isListening = false;
         _pressedDir = null;
-        _webController = null;
-        _webLoading = false;
-        _webError = null;
         _videoStatus = '';
       });
     }
-  }
-
-  Future<void> _initVideoWebView() async {
-    final token = await _studio.getToken();
-    if (!mounted || _appMode != _AppMode.video) return;
-    if (token != null) {
-      try {
-        await WebViewCookieManager().setCookie(WebViewCookie(
-          name: 'studio_session',
-          value: token,
-          domain: StudioConfig.host,
-          path: '/',
-        ));
-      } catch (e) {
-        debugPrint('[duck-ctl] webview cookie error: $e');
-      }
-    }
-    if (!mounted || _appMode != _AppMode.video) return;
-    final controller = WebViewController()
-      ..setJavaScriptMode(JavaScriptMode.unrestricted)
-      ..setBackgroundColor(Colors.black)
-      ..setNavigationDelegate(NavigationDelegate(
-        onPageFinished: (url) {
-          if (!mounted || _appMode != _AppMode.video) return;
-          setState(() {
-            _webLoading = false;
-            if (_videoStatus == '正在连接摄像头…') _videoStatus = '摄像头页面已加载';
-          });
-        },
-        onWebResourceError: (error) {
-          if (!mounted || _appMode != _AppMode.video) return;
-          if (error.isForMainFrame == false) return;
-          setState(() {
-            _webLoading = false;
-            _webError = '页面加载失败：${error.description}';
-          });
-        },
-      ));
-    try {
-      await controller.loadRequest(Uri.parse(StudioConfig.cameraPageUrl));
-    } catch (e) {
-      if (mounted && _appMode == _AppMode.video) {
-        setState(() {
-          _webLoading = false;
-          _webError = '页面加载失败：$e';
-        });
-      }
-      return;
-    }
-    if (!mounted || _appMode != _AppMode.video) return;
-    setState(() => _webController = controller);
-  }
-
-  void _retryVideoPage() {
-    setState(() {
-      _webController = null;
-      _webLoading = true;
-      _webError = null;
-      _videoStatus = '正在连接摄像头…';
-    });
-    unawaited(_initVideoWebView());
   }
 
   void _onDirDown(String dir, double vx, double vyaw) {
@@ -433,12 +581,48 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
 
   @override
   void dispose() {
+    unawaited(_ble.setCameraStreaming(false));
     _studioSub?.cancel();
+    _sttSub?.cancel();
     _studio.dispose();
-    _speech.cancel();
+    unawaited(_shutdownStt());
+    unawaited(_shutdownSessions());
     _controller.dispose();
     _focusNode.dispose();
     super.dispose();
+  }
+
+  Future<void> _shutdownStt() async {
+    try {
+      await _stt.cancel();
+    } catch (_) {}
+  }
+
+  /// 退出前结束当前会话并尽力生成摘要（进程可能来不及完成，
+  /// 下次启动后也可在历史页手动「生成摘要」）。
+  Future<void> _shutdownSessions() async {
+    try {
+      final closed = await _sessions.closeActive();
+      if (closed != null && closed.messages.isNotEmpty) {
+        await _summarizeSession(closed);
+      }
+    } catch (e) {
+      debugPrint('[duck-ctl] session shutdown error: $e');
+    }
+  }
+
+  Future<void> _openHistory() async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => SessionListPage(
+          store: _sessions,
+          summarizeFn: _summarizeSession,
+          onChanged: () {
+            if (mounted) setState(() {});
+          },
+        ),
+      ),
+    );
   }
 
   @override
@@ -449,6 +633,20 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
       appBar: AppBar(
         backgroundColor: color.inversePrimary,
         title: const Text('duck-ctl'),
+        actions: [
+          IconButton(
+            key: const Key('history_button'),
+            tooltip: '历史会话',
+            icon: const Icon(Icons.history),
+            onPressed: _openHistory,
+          ),
+          IconButton(
+            key: const Key('settings_button'),
+            tooltip: '设置',
+            icon: const Icon(Icons.settings),
+            onPressed: _openSettingsDialog,
+          ),
+        ],
       ),
       body: SafeArea(
         child: Padding(
@@ -657,7 +855,6 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
   }
 
   Widget _buildVideoMode(BuildContext context) {
-    final controller = _webController;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -666,41 +863,7 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
             borderRadius: BorderRadius.circular(8),
             child: Container(
               color: Colors.black,
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  if (controller != null) WebViewWidget(controller: controller),
-                  if (_webLoading || controller == null)
-                    const Center(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          CircularProgressIndicator(color: Colors.white),
-                          SizedBox(height: 10),
-                          Text('正在加载摄像头页面…', style: TextStyle(color: Colors.white70)),
-                        ],
-                      ),
-                    ),
-                  if (_webError != null)
-                    Container(
-                      color: Colors.black87,
-                      alignment: Alignment.center,
-                      padding: const EdgeInsets.all(16),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(
-                            _webError!,
-                            style: const TextStyle(color: Colors.white),
-                            textAlign: TextAlign.center,
-                          ),
-                          const SizedBox(height: 10),
-                          ElevatedButton(onPressed: _retryVideoPage, child: const Text('重试')),
-                        ],
-                      ),
-                    ),
-                ],
-              ),
+              child: DuckCameraView(ble: _ble, nightMode: _videoNight),
             ),
           ),
         ),
@@ -901,6 +1064,182 @@ class _BleScanDialogState extends State<_BleScanDialog> {
         TextButton(
           onPressed: () => Navigator.of(context).pop(),
           child: const Text('取消'),
+        ),
+      ],
+    );
+  }
+}
+
+/// 设置对话框：调节 duck 扬声器音量（offagent /volume API）+ 试听提示音，
+/// 以及视频白天/晚上模式（本地显示滤镜，选择即保存）。
+class _SettingsDialog extends StatefulWidget {
+  const _SettingsDialog({this.onVideoModeChanged});
+
+  /// 视频模式变化回调（'day' / 'night'），用于实时刷新视频画面。
+  final ValueChanged<String>? onVideoModeChanged;
+
+  @override
+  State<_SettingsDialog> createState() => _SettingsDialogState();
+}
+
+class _SettingsDialogState extends State<_SettingsDialog> {
+  final VolumeApi _api = const VolumeApi();
+  double _volume = 1.0;
+  double _min = 0.0;
+  double _max = 1.5;
+  bool _loading = true;
+  String _hint = '';
+  String _videoMode = AppPrefs.instance.videoMode;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    try {
+      final v = await _api.get();
+      if (!mounted) return;
+      setState(() {
+        _volume = v.volume;
+        _min = v.min;
+        _max = v.max;
+        _loading = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _hint = '无法连接 duck（${_api.host}）';
+      });
+    }
+  }
+
+  Future<void> _apply(double v) async {
+    setState(() {
+      _volume = v;
+      _hint = '保存中…';
+    });
+    try {
+      final confirmed = await _api.set(v);
+      if (!mounted) return;
+      setState(() => _hint = '已保存 ${(confirmed * 100).round()}%');
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _hint = '保存失败');
+    }
+  }
+
+  Future<void> _beep() async {
+    setState(() => _hint = '试听中…');
+    try {
+      await _api.beep();
+      if (!mounted) return;
+      setState(() => _hint = '试听完毕（当前音量 ${( _volume * 100).round()}%）');
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _hint = '试听失败');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final pct = (_volume * 100).round();
+    return AlertDialog(
+      title: const Text('设置'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            '扬声器音量（duck ${_api.host}）',
+            style: Theme.of(context).textTheme.titleSmall,
+          ),
+          const SizedBox(height: 4),
+          if (_loading)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 16),
+              child: Center(child: CircularProgressIndicator()),
+            )
+          else ...[
+            Slider(
+              value: _volume.clamp(_min, _max),
+              min: _min,
+              max: _max,
+              divisions: 15,
+              label: '$pct%',
+              onChanged: (v) => setState(() {
+                _volume = v;
+                _hint = '';
+              }),
+              onChangeEnd: _apply,
+            ),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text('$pct%', style: Theme.of(context).textTheme.headlineSmall),
+                TextButton.icon(
+                  onPressed: _beep,
+                  icon: const Icon(Icons.hearing, size: 16),
+                  label: const Text('试听'),
+                ),
+              ],
+            ),
+            SizedBox(
+              height: 18,
+              child: Text(
+                _hint,
+                style: Theme.of(context).textTheme.bodySmall,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ],
+          const SizedBox(height: 12),
+          const Divider(height: 1),
+          const SizedBox(height: 8),
+          Text(
+            '视频模式（画面显示）',
+            style: Theme.of(context).textTheme.titleSmall,
+          ),
+          const SizedBox(height: 6),
+          SegmentedButton<String>(
+            segments: const [
+              ButtonSegment(
+                value: 'day',
+                icon: Icon(Icons.wb_sunny_outlined, size: 18),
+                label: Text('白天'),
+              ),
+              ButtonSegment(
+                value: 'night',
+                icon: Icon(Icons.nightlight_round_outlined, size: 18),
+                label: Text('晚上'),
+              ),
+            ],
+            selected: {_videoMode},
+            onSelectionChanged: (values) async {
+              final mode = values.first;
+              if (mode == _videoMode) return;
+              setState(() => _videoMode = mode);
+              AppPrefs.instance.videoMode = mode;
+              await AppPrefs.instance.save();
+              widget.onVideoModeChanged?.call(mode);
+            },
+          ),
+          const SizedBox(height: 4),
+          Text(
+            _videoMode == 'night'
+                ? '晚上模式：画面提亮，适合暗光环境'
+                : '白天模式：显示摄像头原始画面',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('关闭'),
         ),
       ],
     );
