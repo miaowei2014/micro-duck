@@ -66,6 +66,11 @@ flutter:
   # the material Icons class.
   uses-material-design: true
 
+  # 手柄摇杆素材（视频模式方向控制，见 lib/joystick_pad.dart）。
+  assets:
+    - assets/joystick/base.png
+    - assets/joystick/knob.png
+
   # 模型不再随 IPA 打包（曾占 ~593MB / 94% 体积）：
   #   - qwen2.5-0.5b-instruct-q4_k_m.gguf（491MB，本地也不入库）
   #   - assets/tts/duck_voice/（63MB，入库，仅作测试与分发源）

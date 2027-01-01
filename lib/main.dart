@@ -7,6 +7,7 @@ import 'app_prefs.dart';
 import 'ble_service.dart';
 import 'ble_service_api.dart';
 import 'camera_view.dart';
+import 'joystick_pad.dart';
 import 'model_assets.dart';
 import 'model_service.dart';
 import 'model_service_api.dart';
@@ -84,7 +85,10 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
 
   // 视频模式状态（画面经 BLE NUS TX 接收，见 camera_view.dart）
   String _videoStatus = '';
-  String? _pressedDir;
+
+  /// 摇杆运动状态：拖动中持续下发速度帧，松手/回中位即停止。
+  bool _joyMoving = false;
+  DateTime _joyLastSent = DateTime.fromMillisecondsSinceEpoch(0);
 
   /// 视频显示模式：false 白天（原图）/ true 晚上（提亮滤镜）。
   bool _videoNight = false;
@@ -216,6 +220,10 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
             ? '语音：中文就绪（zh_CN，含声纹识别）'
             : '语音：未获得麦克风/识别权限';
       });
+      // 语音聊天模式：启动即自动聆听，无需手动点麦克风。
+      if (ok && _mode == _InputMode.voice && _appMode == _AppMode.text) {
+        unawaited(_toggleListening());
+      }
     } catch (e) {
       debugPrint('[duck-ctl] stt init error: $e');
       if (!mounted) return;
@@ -232,7 +240,7 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
     final words = t.text.trim();
     if (words.isEmpty) return;
     if (t.isFinal) {
-      unawaited(_finishListening(finalText: words));
+      unawaited(_finishListening(finalText: words, auto: true));
     } else {
       _lastPartial = words;
       setState(() => _speechStatus = '语音：识别中 $words');
@@ -240,7 +248,9 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
   }
 
   /// 结束一次聆听：停止录音 → 声纹识别（陌生声音弹窗注册）→ 处理文本。
-  Future<void> _finishListening({String? finalText}) async {
+  /// [auto] 为 true 表示由语音停顿（final）触发；语音聊天模式下处理完
+  /// 自动继续聆听，实现「语音间隔间自动发送」的连续对话。
+  Future<void> _finishListening({String? finalText, bool auto = false}) async {
     if (!mounted || !_isListening) return;
     setState(() {
       _isListening = false;
@@ -283,24 +293,27 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
 
     if (text.isEmpty) {
       if (mounted) setState(() => _speechStatus = '语音：未识别到内容');
+      unawaited(_maybeRestartVoiceChat(auto));
       return;
     }
     if (_appMode == _AppMode.video || _mode == _InputMode.voice) {
-      // 聊天模式（或视频页）：语音停顿（final = 输入空闲）→ 自动发送。
+      // 语音聊天模式（或视频页）：语音停顿（final = 输入空闲）→ 自动发送。
       if (_isSending) {
         _appendInput(text);
         if (mounted) {
           setState(() => _speechStatus = '上一条还在处理，识别内容已填入输入框');
         }
+        unawaited(_maybeRestartVoiceChat(auto));
         return;
       }
       if (mounted) {
         setState(() {
-          _speechStatus = '聊天模式：已识别 $text，自动发送';
+          _speechStatus = '语音聊天：已识别 $text，自动发送';
           if (_appMode == _AppMode.video) _videoStatus = '已识别：$text';
         });
       }
       await _sendTextValue(text);
+      unawaited(_maybeRestartVoiceChat(auto));
     } else {
       // 问答模式：与文本输入一致，识别内容填入输入框，手动点「发送」。
       _appendInput(text);
@@ -310,6 +323,19 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
             : '问答模式：已识别（$_lastSpeaker），点「发送」');
       }
     }
+  }
+
+  /// 语音聊天模式连续对话：一次停顿处理完后自动恢复聆听
+  /// （仅文本页；手动停止 / 切走模式不重启）。
+  Future<void> _maybeRestartVoiceChat(bool auto) async {
+    if (!auto || !mounted) return;
+    if (_appMode != _AppMode.text || _mode != _InputMode.voice) return;
+    if (!_speechReady || _isListening) return;
+    // 等 STT 完全停稳再重启，避免 start/stop 竞争。
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    if (!mounted || _isListening) return;
+    if (_appMode != _AppMode.text || _mode != _InputMode.voice) return;
+    await _toggleListening();
   }
 
   /// 安静停止（模式切换等场景丢弃当前聆听内容）。
@@ -433,15 +459,20 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
     }
   }
 
-  void _switchMode(_InputMode next) {
-    if (_isListening) unawaited(_stopQuietly());
+  Future<void> _switchMode(_InputMode next) async {
+    if (_isListening) await _stopQuietly();
+    if (!mounted) return;
     setState(() {
       _mode = next;
       _isListening = false;
-      _speechStatus = next == _InputMode.voice ? '聊天模式：中文就绪（zh_CN）' : '问答模式';
+      _speechStatus = next == _InputMode.voice ? '语音聊天：中文就绪（zh_CN）' : '问答模式';
     });
     if (next == _InputMode.text) {
       _focusNode.requestFocus();
+    } else {
+      // 语音聊天模式：收起键盘，自动开始聆听（无需点麦克风）。
+      _focusNode.unfocus();
+      if (_speechReady) unawaited(_toggleListening());
     }
   }
 
@@ -567,11 +598,10 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
     return _ble.sendText(answer);
   }
 
-  void _switchAppMode(_AppMode next) {
+  Future<void> _switchAppMode(_AppMode next) async {
     if (_appMode == next) return;
-    if (_isListening) {
-      unawaited(_stopQuietly());
-    }
+    if (_isListening) await _stopQuietly();
+    if (!mounted) return;
     if (next == _AppMode.video) {
       setState(() {
         _appMode = _AppMode.video;
@@ -596,19 +626,39 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
       setState(() {
         _appMode = _AppMode.text;
         _isListening = false;
-        _pressedDir = null;
+        _joyMoving = false;
         _videoStatus = '';
       });
+      // 回到文本页：若处于语音聊天模式，恢复自动聆听。
+      if (_mode == _InputMode.voice && _speechReady) {
+        unawaited(_toggleListening());
+      }
     }
   }
 
-  void _onDirDown(String dir, double vx, double vyaw) {
-    setState(() => _pressedDir = dir);
+  /// 摇杆拖动中：归一化方向 → 速度（上=前进 vx+，左=左转 vyaw+），
+  /// 120ms 节流下发；回到死区/中位即停止。
+  void _onJoystickMove(double nx, double ny) {
+    final vx = -0.25 * ny;
+    final vyaw = -nx;
+    final moving = vx != 0 || vyaw != 0;
+    if (!moving) {
+      if (_joyMoving) {
+        _joyMoving = false;
+        _studio.stopMove();
+      }
+      return;
+    }
+    final now = DateTime.now();
+    if (_joyMoving && now.difference(_joyLastSent).inMilliseconds < 120) return;
+    _joyMoving = true;
+    _joyLastSent = now;
     unawaited(_studio.startMove(vx: vx, vyaw: vyaw));
   }
 
-  void _onDirUp(String dir) {
-    if (_pressedDir != null) setState(() => _pressedDir = null);
+  /// 摇杆松手：停止运动。
+  void _onJoystickEnd() {
+    _joyMoving = false;
     _studio.stopMove();
   }
 
@@ -769,7 +819,8 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
                   ),
                 ],
                 selected: {_appMode},
-                onSelectionChanged: (selected) => _switchAppMode(selected.first),
+                onSelectionChanged: (selected) =>
+                    unawaited(_switchAppMode(selected.first)),
               ),
               const SizedBox(height: 10),
               Expanded(
@@ -831,9 +882,11 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
         TextField(
           controller: _controller,
           focusNode: _focusNode,
+          // 语音聊天模式：只读展示识别结果，键盘保持隐藏（自动语音输入）。
+          readOnly: _mode == _InputMode.voice,
           decoration: InputDecoration(
             labelText: _mode == _InputMode.voice
-                ? '聊天模式：点下方「聊天模式」说话，停顿后自动发送'
+                ? '语音聊天：自动聆听，语音停顿后经蓝牙自动发送'
                 : '问答模式：输入文字后点「发送」',
             border: const OutlineInputBorder(),
           ),
@@ -847,7 +900,7 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
         Row(
           children: [
             ChoiceChip(
-              label: Text(_isListening ? '停止聆听' : '聊天模式'),
+              label: Text(_isListening ? '停止聆听' : '语音聊天'),
               avatar: Icon(
                 _isListening ? Icons.stop : Icons.mic,
                 size: 18,
@@ -858,7 +911,7 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
                 if (selected && _mode == _InputMode.voice) {
                   _toggleListening();
                 } else {
-                  _switchMode(_InputMode.voice);
+                  unawaited(_switchMode(_InputMode.voice));
                 }
               },
             ),
@@ -868,12 +921,12 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
               avatar: const Icon(Icons.keyboard, size: 18),
               selected: _mode == _InputMode.text,
               onSelected: (selected) {
-                if (selected) _switchMode(_InputMode.text);
+                if (selected) unawaited(_switchMode(_InputMode.text));
               },
             ),
             const Spacer(),
             ElevatedButton.icon(
-              // 聊天模式自动发送，发送按钮禁用（灰掉）；问答模式手动发送。
+              // 语音聊天模式自动发送，发送按钮禁用（灰掉）；问答模式手动发送。
               onPressed:
                   (_isSending || _mode == _InputMode.voice) ? null : _sendText,
               icon: _isSending
@@ -970,54 +1023,10 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
   }
 
   Widget _buildDirectionPad(BuildContext context) {
-    return SizedBox(
-      width: 52 * 3,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          _buildDirButton(context, 'up', Icons.keyboard_arrow_up, 0.25, 0, '前进'),
-          Row(
-            children: [
-              _buildDirButton(context, 'left', Icons.keyboard_arrow_left, 0, 1.0, '左转'),
-              const Spacer(),
-              _buildDirButton(context, 'right', Icons.keyboard_arrow_right, 0, -1.0, '右转'),
-            ],
-          ),
-          _buildDirButton(context, 'down', Icons.keyboard_arrow_down, -0.25, 0, '后退'),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildDirButton(
-    BuildContext context,
-    String dir,
-    IconData icon,
-    double vx,
-    double vyaw,
-    String label,
-  ) {
-    final active = _pressedDir == dir;
-    final color = Theme.of(context).colorScheme;
-    return Semantics(
-      button: true,
-      label: label,
-      child: GestureDetector(
-        key: Key('dir_$dir'),
-        behavior: HitTestBehavior.opaque,
-        onTapDown: (_) => _onDirDown(dir, vx, vyaw),
-        onTapUp: (_) => _onDirUp(dir),
-        onTapCancel: () => _onDirUp(dir),
-        child: Container(
-          width: 52,
-          height: 52,
-          decoration: BoxDecoration(
-            color: active ? color.primary : Colors.grey.shade800.withValues(alpha: 0.9),
-            shape: BoxShape.circle,
-          ),
-          child: Icon(icon, size: 32, color: active ? color.onPrimary : Colors.white),
-        ),
-      ),
+    // 手柄摇杆（assets/joystick）：圆环内拖动控制 4 个方向。
+    return JoystickPad(
+      onChange: _onJoystickMove,
+      onEnd: _onJoystickEnd,
     );
   }
 }
