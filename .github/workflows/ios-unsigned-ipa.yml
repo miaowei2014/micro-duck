@@ -89,12 +89,14 @@ jobs:
           APP_PATH="$(find build/ios/iphoneos -maxdepth 1 -name '*.app' -type d -print -quit)"
           FA="$APP_PATH/Frameworks/App.framework/flutter_assets/assets"
           echo "flutter assets: $(find "$FA" -type f 2>/dev/null | wc -l) files"
-          # 三个模型组都不能出现在包里
+          # 四个模型组都不能出现在包里
           if find "$FA" -type f \( -name '*.gguf' -o -name 'duck_voice.onnx' \
-              -o -name '3dspeaker_*.onnx' \) 2>/dev/null | grep -q .; then
+              -o -name '3dspeaker_*.onnx' -o -name '*.tflite' \
+              -o -name 'yolo_labels.txt' \) 2>/dev/null | grep -q .; then
             echo "::error::model files found in bundle — they must be imported via 文件 app"
             find "$FA" -type f \( -name '*.gguf' -o -name 'duck_voice.onnx' \
-              -o -name '3dspeaker_*.onnx' \)
+              -o -name '3dspeaker_*.onnx' -o -name '*.tflite' \
+              -o -name 'yolo_labels.txt' \)
             exit 1
           fi
           SIZE_KB="$(du -sk "$APP_PATH" | cut -f1)"

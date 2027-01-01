@@ -11,6 +11,9 @@ class AppPrefs {
   /// 视频显示模式：'day' 白天（原始画面）/ 'night' 晚上（提亮滤镜）。
   String videoMode = 'day';
 
+  /// 视频模式「识别」开关：打开后 YOLO 物体识别画框 + 标注名称。
+  bool videoDetect = false;
+
   Future<void> load() async {
     try {
       final dir = await getApplicationDocumentsDirectory();
@@ -19,6 +22,8 @@ class AppPrefs {
       final map = jsonDecode(await f.readAsString()) as Map<String, dynamic>;
       final m = map['videoMode'];
       if (m == 'day' || m == 'night') videoMode = m;
+      final d = map['videoDetect'];
+      if (d is bool) videoDetect = d;
     } catch (_) {
       // 读取失败沿用默认值
     }
@@ -27,8 +32,10 @@ class AppPrefs {
   Future<void> save() async {
     try {
       final dir = await getApplicationDocumentsDirectory();
-      await File('${dir.path}/settings.json')
-          .writeAsString(jsonEncode({'videoMode': videoMode}));
+      await File('${dir.path}/settings.json').writeAsString(jsonEncode({
+        'videoMode': videoMode,
+        'videoDetect': videoDetect,
+      }));
     } catch (_) {
       // 写失败忽略（下次设置时再试）
     }

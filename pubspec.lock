@@ -216,6 +216,14 @@ packages:
     description: flutter
     source: sdk
     version: "0.0.0"
+  flutter_vision:
+    dependency: "direct main"
+    description:
+      name: flutter_vision
+      sha256: aa893216549a3c1656b137441809aa1320b06c2f706e0b49cff09df0df097c3e
+      url: "https://pub.dev"
+    source: hosted
+    version: "3.0.2"
   flutter_web_plugins:
     dependency: transitive
     description: flutter

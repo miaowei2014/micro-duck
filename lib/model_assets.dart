@@ -62,7 +62,26 @@ class ModelAssets {
     ],
   );
 
-  static const List<ModelGroupSpec> groups = [llm, tts, spk];
+  /// 视频模式物体识别（YOLOv11n / LiteRT，手机端推理）。
+  static const ModelGroupSpec vision = ModelGroupSpec(
+    id: 'vision',
+    title: '物体识别 YOLO（视频模式「识别」开关）',
+    hint: '缺失时视频模式的识别开关不可用',
+    files: [
+      ModelFileSpec(
+        fileName: 'yolov11n.tflite',
+        expectedSize: 5434695,
+        label: 'YOLO 模型（5.4MB）',
+      ),
+      ModelFileSpec(
+        fileName: 'yolo_labels.txt',
+        expectedSize: 620,
+        label: '类别名称表（80 类）',
+      ),
+    ],
+  );
+
+  static const List<ModelGroupSpec> groups = [llm, tts, spk, vision];
 
   /// 查找一个模型文件的绝对路径；未导入返回 null。
   static Future<String?> resolveFile(String fileName) async {

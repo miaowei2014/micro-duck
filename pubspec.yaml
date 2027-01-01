@@ -41,6 +41,8 @@ dependencies:
   flutter_blue_plus: ^2.3.17
   sherpa_onnx: ^2.0.4
   stt_record: ^0.0.8
+  # 视频模式物体识别（YOLO / LiteRT，模型同样外置到「文件」导入）。
+  flutter_vision: ^3.0.2
 
 dev_dependencies:
   flutter_test:

@@ -61,3 +61,6 @@ assets/models/*.gguf
 
 # 声纹模型（CI/本地按需下载，不入库；打包分发见 docs/08）
 assets/spk/*.onnx
+
+# YOLO 物体识别模型（不入库，随模型包分发）
+assets/yolo/

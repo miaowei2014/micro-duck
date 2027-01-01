@@ -89,6 +89,9 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
   /// 视频显示模式：false 白天（原图）/ true 晚上（提亮滤镜）。
   bool _videoNight = false;
 
+  /// 视频模式「识别」开关：打开后 YOLO 画框 + 标注名称（见 camera_view.dart）。
+  bool _videoDetect = false;
+
   @override
   void initState() {
     super.initState();
@@ -99,7 +102,10 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
     unawaited(_warmupSpeaker());
     unawaited(AppPrefs.instance.load().then((_) {
       if (mounted) {
-        setState(() => _videoNight = AppPrefs.instance.videoMode == 'night');
+        setState(() {
+          _videoNight = AppPrefs.instance.videoMode == 'night';
+          _videoDetect = AppPrefs.instance.videoDetect;
+        });
       }
     }));
     _ble.connect().then((_) {
@@ -163,6 +169,13 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
         onRecheckModels: _recheckModels,
       ),
     );
+  }
+
+  /// 切换视频模式「识别」开关（YOLO 物体识别，模型缺失时画面内给出提示）。
+  Future<void> _setVideoDetect(bool on) async {
+    setState(() => _videoDetect = on);
+    AppPrefs.instance.videoDetect = on;
+    await AppPrefs.instance.save();
   }
 
   /// 用户通过「文件」App 导入模型后：重新检查并重试加载三个模型引擎。
@@ -887,16 +900,40 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
             borderRadius: BorderRadius.circular(8),
             child: Container(
               color: Colors.black,
-              child: DuckCameraView(ble: _ble, nightMode: _videoNight),
+              child: DuckCameraView(
+                ble: _ble,
+                nightMode: _videoNight,
+                detectEnabled: _videoDetect,
+              ),
             ),
           ),
         ),
         const SizedBox(height: 6),
-        Text(
-          _videoStatus,
-          style: Theme.of(context).textTheme.bodySmall,
-          maxLines: 2,
-          overflow: TextOverflow.ellipsis,
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                _videoStatus,
+                style: Theme.of(context).textTheme.bodySmall,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            const SizedBox(width: 8),
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text('识别', style: Theme.of(context).textTheme.bodySmall),
+                const SizedBox(width: 2),
+                Switch(
+                  key: const Key('video_detect_switch'),
+                  value: _videoDetect,
+                  onChanged: _setVideoDetect,
+                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+              ],
+            ),
+          ],
         ),
         const SizedBox(height: 6),
         Row(
