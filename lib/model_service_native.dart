@@ -1,15 +1,13 @@
-import 'dart:io';
-
-import 'package:flutter/services.dart';
 import 'package:nobodywho/nobodywho.dart' as nobodywho;
-import 'package:path_provider/path_provider.dart';
 
+import 'model_assets.dart';
 import 'model_service_api.dart';
 
-/// iOS / Android / macOS / Linux / Windows：使用随 App 打包的 GGUF 模型离线推理。
+/// iOS / Android / macOS / Linux / Windows：加载 GGUF 模型离线推理。
+///
+/// 模型（491MB）不随 IPA 打包，由用户通过「文件」App 导入到本 App 文档
+/// 目录（见 [ModelAssets]），直接按路径加载、无需拷贝。
 class ModelServiceImpl implements ModelService {
-  static const String _assetPath =
-      'assets/models/qwen2.5-0.5b-instruct-q4_k_m.gguf';
   static const String _modelFileName = 'qwen2.5-0.5b-instruct-q4_k_m.gguf';
 
   nobodywho.Chat? _chat;
@@ -21,29 +19,23 @@ class ModelServiceImpl implements ModelService {
   @override
   Future<void> prepare() async {
     if (_chat != null) return;
-    _status = '正在解包并加载 Qwen2.5-0.5B（首次加载需要几秒）…';
+    _status = '正在加载 Qwen2.5-0.5B（首次加载需要几秒）…';
     try {
       await nobodywho.NobodyWho.init();
 
-      final dir = await getApplicationDocumentsDirectory();
-      final modelFile = File('${dir.path}/$_modelFileName');
-      final ByteData data = await rootBundle.load(_assetPath);
-
-      if (!await modelFile.exists() ||
-          await modelFile.length() != data.lengthInBytes) {
-        await modelFile.writeAsBytes(
-          data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
-          flush: true,
-        );
+      final modelPath = await ModelAssets.resolveFile(_modelFileName);
+      if (modelPath == null) {
+        _status = '缺少 LLM 模型：请通过「文件」App 导入 $_modelFileName（491MB）';
+        throw Exception(_status);
       }
 
       _chat = await nobodywho.Chat.fromPath(
-        modelPath: modelFile.path,
+        modelPath: modelPath,
         systemPrompt: '你是一个简洁、有帮助的中文助手，请用中文回答。',
       );
       _status = 'Qwen2.5-0.5B 已就绪（离线推理）';
     } catch (e) {
-      _status = '模型加载失败：$e';
+      if (!_status.startsWith('缺少 LLM 模型')) _status = '模型加载失败：$e';
       rethrow;
     }
   }

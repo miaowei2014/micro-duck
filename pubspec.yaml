@@ -64,14 +64,11 @@ flutter:
   # the material Icons class.
   uses-material-design: true
 
-  assets:
-    - assets/models/qwen2.5-0.5b-instruct-q4_k_m.gguf
-    # duck 定制音色 TTS 模型（duck_voice：onnx + tokens + lexicon，已入库，
-    # 与 duck 端 Piper 原声一致）；MANIFEST 列出解包到文档目录的清单。
-    - assets/tts/
-    - assets/tts/duck_voice/
-    # sherpa-onnx 声纹识别模型（CI 下载，同上）
-    - assets/spk/
+  # 模型不再随 IPA 打包（曾占 ~593MB / 94% 体积）：
+  #   - qwen2.5-0.5b-instruct-q4_k_m.gguf（491MB，本地也不入库）
+  #   - assets/tts/duck_voice/（63MB，入库，仅作测试与分发源）
+  #   - assets/spk/（40MB，CI 下载，仅作测试）
+  # 用户通过「文件」App 手动导入到 App 文档目录，见 lib/model_assets.dart。
 
   # To add assets to your application, add an assets section, like this:
   # assets:

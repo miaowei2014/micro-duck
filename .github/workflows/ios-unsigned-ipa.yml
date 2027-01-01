@@ -35,29 +35,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      # 469MB 的 GGUF 模型不入库，构建时下载并随 App 打包
-      - name: Download Qwen2.5-0.5B GGUF model
-        run: |
-          set -euo pipefail
-          mkdir -p assets/models
-          curl -fL --retry 3 --retry-delay 2 \
-            -o assets/models/qwen2.5-0.5b-instruct-q4_k_m.gguf \
-            "https://modelscope.cn/models/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/master/qwen2.5-0.5b-instruct-q4_k_m.gguf"
-          ls -lh assets/models/qwen2.5-0.5b-instruct-q4_k_m.gguf
-
-      # 40MB 的 sherpa-onnx 声纹识别模型不入库，构建时下载并随 App 打包
-      # （手机端识别说话人 → 对话按人按 session 保存）
-      - name: Download speaker model (sherpa-onnx 3dspeaker zh)
-        run: |
-          set -euo pipefail
-          mkdir -p assets/spk
-          curl -fL --retry 3 --retry-delay 2 \
-            -o assets/spk/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx \
-            "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"
-          (cd assets/spk && find . -type f ! -name MANIFEST ! -name .gitkeep \
-            | sed 's|^\./||' | sort > MANIFEST)
-          ls -lh assets/spk/
-          cat assets/spk/MANIFEST
+      # 注意：模型（GGUF 491MB / TTS 63MB / 声纹 40MB）不再随 IPA 打包，
+      # 由用户通过「文件」App 导入到 App 文档目录（见 lib/model_assets.dart）。
+      # 此处不要下载/打包任何模型，否则 IPA 会从 ~150MB 涨回 ~630MB。
 
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
@@ -101,21 +81,30 @@ jobs:
       - name: Build iOS without code signing
         run: flutter build ios --${{ inputs.build_mode || 'release' }} --no-codesign
 
-      # 防回归：TTS（duck_voice，入库资产）与声纹模型必须真的被打进 .app。
-      # 曾因 Flutter 资产不递归子目录导致 TTS 模型没打包 → 合成失败回退
-      # duck Piper（延迟 15s），故在此硬性断言关键文件存在。
-      - name: Verify bundled TTS/speaker assets
+      # 防回归：模型必须【不】被打进 .app（外置导入后 IPA 应 ~150MB）。
+      # 曾经模型占 IPA 体积 94%（632MB），任何模型重新打包都要在这里被拦下。
+      - name: Verify models are NOT bundled
         run: |
           set -euo pipefail
-          FA="build/ios/iphoneos/Runner.app/Frameworks/App.framework/flutter_assets/assets"
-          echo "tts files: $(find "$FA/tts" -type f | wc -l)"
-          echo "spk files: $(find "$FA/spk" -type f | wc -l)"
-          test -f "$FA/tts/MANIFEST"
-          test -f "$FA/tts/duck_voice/duck_voice.onnx"
-          test -f "$FA/tts/duck_voice/tokens.txt"
-          test -f "$FA/tts/duck_voice/lexicon.txt"
-          test -f "$FA/spk/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"
-          echo "bundled assets OK"
+          APP_PATH="$(find build/ios/iphoneos -maxdepth 1 -name '*.app' -type d -print -quit)"
+          FA="$APP_PATH/Frameworks/App.framework/flutter_assets/assets"
+          echo "flutter assets: $(find "$FA" -type f 2>/dev/null | wc -l) files"
+          # 三个模型组都不能出现在包里
+          if find "$FA" -type f \( -name '*.gguf' -o -name 'duck_voice.onnx' \
+              -o -name '3dspeaker_*.onnx' \) 2>/dev/null | grep -q .; then
+            echo "::error::model files found in bundle — they must be imported via 文件 app"
+            find "$FA" -type f \( -name '*.gguf' -o -name 'duck_voice.onnx' \
+              -o -name '3dspeaker_*.onnx' \)
+            exit 1
+          fi
+          SIZE_KB="$(du -sk "$APP_PATH" | cut -f1)"
+          echo "Runner.app size: ${SIZE_KB} KB"
+          # 模型外置后应 < 250MB（实测 ~160MB）；超限说明模型又被打进包了
+          if [ "$SIZE_KB" -ge 256000 ]; then
+            echo "::error::Runner.app is ${SIZE_KB} KB (>=250MB) — models probably bundled again"
+            exit 1
+          fi
+          echo "external-model build OK"
 
       # 手动把 .app 包装成标准 IPA 结构：Payload/<App>.app
       - name: Package unsigned IPA

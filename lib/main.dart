@@ -7,6 +7,7 @@ import 'app_prefs.dart';
 import 'ble_service.dart';
 import 'ble_service_api.dart';
 import 'camera_view.dart';
+import 'model_assets.dart';
 import 'model_service.dart';
 import 'model_service_api.dart';
 import 'session_list_page.dart';
@@ -119,7 +120,7 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
     if (mounted) setState(() {});
   }
 
-  /// 预热手机端 TTS（首次需解包 ~67MB 模型资产，提前做避免首句卡顿）。
+  /// 预热手机端 TTS（模型由「文件」App 导入到文档目录，提前加载避免首句卡顿）。
   Future<void> _warmupTts() async {
     try {
       await _tts.init();
@@ -128,7 +129,7 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
     }
   }
 
-  /// 预热声纹引擎（首次需解包 ~40MB 模型资产）。
+  /// 预热声纹引擎（模型由「文件」App 导入到文档目录，见 ModelAssets）。
   Future<void> _warmupSpeaker() async {
     try {
       await _spk.init();
@@ -159,8 +160,18 @@ class _VoiceInputPageState extends State<VoiceInputPage> {
         onVideoModeChanged: (mode) {
           if (mounted) setState(() => _videoNight = mode == 'night');
         },
+        onRecheckModels: _recheckModels,
       ),
     );
+  }
+
+  /// 用户通过「文件」App 导入模型后：重新检查并重试加载三个模型引擎。
+  Future<void> _recheckModels() async {
+    await Future.wait([
+      _prepareModel(),
+      _warmupTts(),
+      _warmupSpeaker(),
+    ]);
   }
 
   Future<void> _quickConnectBle() async {
@@ -1086,10 +1097,13 @@ class _BleScanDialogState extends State<_BleScanDialog> {
 /// 设置对话框：调节 duck 扬声器音量（offagent /volume API）+ 试听提示音，
 /// 以及视频白天/晚上模式（本地显示滤镜，选择即保存）。
 class _SettingsDialog extends StatefulWidget {
-  const _SettingsDialog({this.onVideoModeChanged});
+  const _SettingsDialog({this.onVideoModeChanged, this.onRecheckModels});
 
   /// 视频模式变化回调（'day' / 'night'），用于实时刷新视频画面。
   final ValueChanged<String>? onVideoModeChanged;
+
+  /// 重新检查外置模型并重试加载（用户导入模型后调用）。
+  final Future<void> Function()? onRecheckModels;
 
   @override
   State<_SettingsDialog> createState() => _SettingsDialogState();
@@ -1104,10 +1118,32 @@ class _SettingsDialogState extends State<_SettingsDialog> {
   String _hint = '';
   String _videoMode = AppPrefs.instance.videoMode;
 
+  /// 外置模型导入状态（null = 检查中）。
+  List<ModelGroupStatus>? _models;
+  bool _checkingModels = false;
+
   @override
   void initState() {
     super.initState();
     _load();
+    _checkModels();
+  }
+
+  Future<void> _checkModels() async {
+    final models = await ModelAssets.check();
+    if (!mounted) return;
+    setState(() => _models = models);
+  }
+
+  /// 「重新检查」：让父页面重试加载三个引擎，再刷新状态列表。
+  Future<void> _recheck() async {
+    setState(() => _checkingModels = true);
+    try {
+      await widget.onRecheckModels?.call();
+      await _checkModels();
+    } finally {
+      if (mounted) setState(() => _checkingModels = false);
+    }
   }
 
   Future<void> _load() async {
@@ -1161,93 +1197,105 @@ class _SettingsDialogState extends State<_SettingsDialog> {
     final pct = (_volume * 100).round();
     return AlertDialog(
       title: const Text('设置'),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            '扬声器音量（duck ${_api.host}）',
-            style: Theme.of(context).textTheme.titleSmall,
-          ),
-          const SizedBox(height: 4),
-          if (_loading)
-            const Padding(
-              padding: EdgeInsets.symmetric(vertical: 16),
-              child: Center(child: CircularProgressIndicator()),
-            )
-          else ...[
-            Slider(
-              value: _volume.clamp(_min, _max),
-              min: _min,
-              max: _max,
-              divisions: 15,
-              label: '$pct%',
-              onChanged: (v) => setState(() {
-                _volume = v;
-                _hint = '';
-              }),
-              onChangeEnd: _apply,
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '扬声器音量（duck ${_api.host}）',
+              style: Theme.of(context).textTheme.titleSmall,
             ),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Text('$pct%', style: Theme.of(context).textTheme.headlineSmall),
-                TextButton.icon(
-                  onPressed: _beep,
-                  icon: const Icon(Icons.hearing, size: 16),
-                  label: const Text('试听'),
+            const SizedBox(height: 4),
+            if (_loading)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 16),
+                child: Center(child: CircularProgressIndicator()),
+              )
+            else ...[
+              Slider(
+                value: _volume.clamp(_min, _max),
+                min: _min,
+                max: _max,
+                divisions: 15,
+                label: '$pct%',
+                onChanged: (v) => setState(() {
+                  _volume = v;
+                  _hint = '';
+                }),
+                onChangeEnd: _apply,
+              ),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text('$pct%',
+                      style: Theme.of(context).textTheme.headlineSmall),
+                  TextButton.icon(
+                    onPressed: _beep,
+                    icon: const Icon(Icons.hearing, size: 16),
+                    label: const Text('试听'),
+                  ),
+                ],
+              ),
+              SizedBox(
+                height: 18,
+                child: Text(
+                  _hint,
+                  style: Theme.of(context).textTheme.bodySmall,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                 ),
-              ],
-            ),
-            SizedBox(
-              height: 18,
-              child: Text(
-                _hint,
-                style: Theme.of(context).textTheme.bodySmall,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
-            ),
-          ],
-          const SizedBox(height: 12),
-          const Divider(height: 1),
-          const SizedBox(height: 8),
-          Text(
-            '视频模式（画面显示）',
-            style: Theme.of(context).textTheme.titleSmall,
-          ),
-          const SizedBox(height: 6),
-          SegmentedButton<String>(
-            segments: const [
-              ButtonSegment(
-                value: 'day',
-                icon: Icon(Icons.wb_sunny_outlined, size: 18),
-                label: Text('白天'),
-              ),
-              ButtonSegment(
-                value: 'night',
-                icon: Icon(Icons.nightlight_round_outlined, size: 18),
-                label: Text('晚上'),
               ),
             ],
-            selected: {_videoMode},
-            onSelectionChanged: (values) async {
-              final mode = values.first;
-              if (mode == _videoMode) return;
-              setState(() => _videoMode = mode);
-              AppPrefs.instance.videoMode = mode;
-              await AppPrefs.instance.save();
-              widget.onVideoModeChanged?.call(mode);
-            },
-          ),
-          const SizedBox(height: 4),
-          Text(
-            _videoMode == 'night'
-                ? '晚上模式：画面提亮，适合暗光环境'
-                : '白天模式：显示摄像头原始画面',
-            style: Theme.of(context).textTheme.bodySmall,
-          ),
-        ],
+            const SizedBox(height: 12),
+            const Divider(height: 1),
+            const SizedBox(height: 8),
+            Text(
+              '视频模式（画面显示）',
+              style: Theme.of(context).textTheme.titleSmall,
+            ),
+            const SizedBox(height: 6),
+            SegmentedButton<String>(
+              segments: const [
+                ButtonSegment(
+                  value: 'day',
+                  icon: Icon(Icons.wb_sunny_outlined, size: 18),
+                  label: Text('白天'),
+                ),
+                ButtonSegment(
+                  value: 'night',
+                  icon: Icon(Icons.nightlight_round_outlined, size: 18),
+                  label: Text('晚上'),
+                ),
+              ],
+              selected: {_videoMode},
+              onSelectionChanged: (values) async {
+                final mode = values.first;
+                if (mode == _videoMode) return;
+                setState(() => _videoMode = mode);
+                AppPrefs.instance.videoMode = mode;
+                await AppPrefs.instance.save();
+                widget.onVideoModeChanged?.call(mode);
+              },
+            ),
+            const SizedBox(height: 4),
+            Text(
+              _videoMode == 'night'
+                  ? '晚上模式：画面提亮，适合暗光环境'
+                  : '白天模式：显示摄像头原始画面',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+            const SizedBox(height: 12),
+            const Divider(height: 1),
+            const SizedBox(height: 8),
+            Text(
+              '模型导入状态',
+              style: Theme.of(context).textTheme.titleSmall,
+            ),
+            const SizedBox(height: 6),
+            ..._modelStatusWidgets(context),
+          ],
+        ),
       ),
       actions: [
         TextButton(
@@ -1256,5 +1304,79 @@ class _SettingsDialogState extends State<_SettingsDialog> {
         ),
       ],
     );
+  }
+
+  /// 模型状态列表 + 导入说明 +「重新检查」按钮。
+  List<Widget> _modelStatusWidgets(BuildContext context) {
+    final models = _models;
+    if (models == null) {
+      return const [
+        Padding(
+          padding: EdgeInsets.symmetric(vertical: 12),
+          child: Center(child: CircularProgressIndicator()),
+        ),
+      ];
+    }
+    final bodySmall = Theme.of(context).textTheme.bodySmall;
+    return [
+      for (final group in models)
+        Padding(
+          padding: const EdgeInsets.only(bottom: 6),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(
+                    group.ok ? Icons.check_circle : Icons.error_outline,
+                    size: 16,
+                    color: group.ok ? Colors.green : Colors.orange,
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      group.spec.title,
+                      style: Theme.of(context).textTheme.bodyMedium,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ],
+              ),
+              for (final f in group.files)
+                Padding(
+                  padding: const EdgeInsets.only(left: 22, top: 2),
+                  child: Text(
+                    f.found
+                        ? '✓ ${f.spec.fileName}'
+                            '${f.sizeSuspect ? '（大小不符，可能没拷完整）' : ''}'
+                        : '✗ ${f.spec.fileName}（${f.spec.label}）',
+                    style: bodySmall,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              if (!group.ok)
+                Padding(
+                  padding: const EdgeInsets.only(left: 22, top: 2),
+                  child: Text(
+                    '缺失影响：${group.spec.hint}',
+                    style: bodySmall?.copyWith(color: Colors.orange),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      const SizedBox(height: 4),
+      Text(
+        '导入方法：把模型文件（保持文件名不变）放入「文件」→ 我的 iPhone → '
+        'duck-ctl 文档目录（可先放进子文件夹再解压/移动），然后点「重新检查」。',
+        style: bodySmall,
+      ),
+      const SizedBox(height: 4),
+      TextButton.icon(
+        onPressed: _checkingModels ? null : _recheck,
+        icon: const Icon(Icons.refresh, size: 16),
+        label: Text(_checkingModels ? '检查中…' : '重新检查'),
+      ),
+    ];
   }
 }

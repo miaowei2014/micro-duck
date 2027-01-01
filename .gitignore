@@ -58,3 +58,6 @@ ios/*.xcodeproj/xcuserdata/
 
 # 469MB 的 GGUF 模型不入库，CI 构建时从 ModelScope 下载并打包
 assets/models/*.gguf
+
+# 声纹模型（CI/本地按需下载，不入库；打包分发见 docs/08）
+assets/spk/*.onnx
